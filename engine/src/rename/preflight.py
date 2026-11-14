@@ -15,7 +15,11 @@ def path_key(path: Path) -> str:
 
 def expected_videos(root: Path, files=None):
     from .source_scan import files_in
-    candidates = files if files is not None else files_in(root) if root.is_dir() else [root]
+    if root.is_dir():
+        candidates = files if files is not None else files_in(root)
+    else:
+        # A single-file plan can retain the original download's full manifest.
+        candidates = [root] if files is None or root in files else []
     return sorted(path for path in candidates if path.suffix.lower() in VIDEO_SUFFIX
                   and path.is_file()
                   and not any(tag in path.name for tag in IGNORE_DIR))

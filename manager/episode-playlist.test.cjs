@@ -1,7 +1,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
-const {regularPlaylist,associatedPlayer,play}=require('../js/episode-playlist.cjs');
+const {regularPlaylist,associatedPlayer,play,setSessionBridge}=require('../js/episode-playlist.cjs');
 
 function fixture(root=path.resolve('media')){
   const work={Name:'作品',DefaultSubtitleGroup:'Other',EPDetails:{},RenameBinding:{files:[]}};
@@ -60,4 +60,16 @@ test('a single episode opens directly and empty selected files report failure',a
   await play({work:{},file,directory:root,shell:{openPath:async file=>{opened.push(file);return '';}}});
   assert.deepEqual(opened,[file]);await fs.writeFile(file,'');
   await assert.rejects(play({work:{},file,directory:root,shell:{}}),/为空文件/);
+});
+
+test('managed MPC-HC launch records a session and starts the configured web port',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'bgm-playlist-'));t.after(async()=>{setSessionBridge(null);await fs.rm(root,{recursive:true,force:true});});const file=path.join(root,'one.mkv');await fs.writeFile(file,'video');const calls=[],sessions=[];
+  setSessionBridge({launchArguments:()=>['/webport','13579'],recordManaged:value=>sessions.push(value)});
+  const result=await play({work:{WorkSaveNo:'WorkSaveNo1'},file,directory:root,platform:'win32',shell:{openPath:async()=>assert.fail('managed session should launch MPC-HC directly')},resolvePlayer:async()=> 'mpc-hc64.exe',launch:async(...args)=>calls.push(args)});
+  assert.deepEqual(result,{files:[file]});assert.deepEqual(calls,[['mpc-hc64.exe',file,['/webport','13579']]]);assert.equal(sessions[0].workId,'WorkSaveNo1');assert.equal(sessions[0].file,file);
+});
+
+test('managed launch never sends MPC-HC switches to a different default player',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'bgm-playlist-'));t.after(async()=>{setSessionBridge(null);await fs.rm(root,{recursive:true,force:true});});const file=path.join(root,'one.mkv');await fs.writeFile(file,'video');const calls=[];
+  setSessionBridge({launchArguments:()=>['/webport','13579'],recordManaged:()=>{}});await play({work:{},file,directory:root,platform:'win32',shell:{},resolvePlayer:async()=> 'other-player.exe',launch:async(...args)=>calls.push(args)});assert.deepEqual(calls,[['other-player.exe',file,[]]]);
 });

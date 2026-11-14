@@ -1,5 +1,5 @@
 'use strict';
-function create({ipc,node,button,notice,setHeader,container,works,openSettings,openWork,match,returnToSearch}){
+function create({ipc,node,button,notice,setHeader,container,works,openSettings,openWork,match}){
   const search=require('./subtitle-sources-ui.cjs').create({ipc,node,button,notice});
   let workId=null;
   function preset(work){workId=work?.id||null;}
@@ -23,6 +23,6 @@ function create({ipc,node,button,notice,setHeader,container,works,openSettings,o
         await match(current,files);
       }:null});
   }
-  return {render,preset,settings:host=>search.settings(host,{onReturn:returnToSearch}),focus:search.focus};
+  return {render,preset,settings:(host,settingsSession)=>search.settings(host,{settingsSession}),focus:search.focus};
 }
 module.exports={create};

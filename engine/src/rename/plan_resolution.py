@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from ..utils.path import DATA_PATH, TASK_PATH
-from .preflight import expected_videos, format_report
+from .preflight import expected_videos, format_report, path_key
 from .rename_strategy import append_version, companions, retarget, custom_filename
 from .utils import VIDEO_SUFFIX, format_episode_filename
 
@@ -241,21 +241,21 @@ def build_adjusted_mapping(plan, edited_rows, *, row_errors=None):
     return mapping, skipped
 
 
-def check_saved_plan(task_id, revision, rows, *, collect_errors=False, subtitle_group=None):
+def check_saved_plan(task_id, revision, rows, *, collect_errors=False, subtitle_group=None, persist=True):
     from .trans import Trans
     plan = load_plan(task_id)
     if not plan or plan['revision'] != revision or plan['state'] != 'pending':
         raise ValueError('方案已失效或已执行，请重新打开')
     if subtitle_group is not None:
         if not isinstance(subtitle_group, str):
-            raise ValueError('字幕组必须是文字')
+            raise ValueError('发布组必须是文字')
         group = subtitle_group.strip()
         if len(group) > 120 or any(c in group for c in '<>:"/\\|?*[]') or any(ord(c) < 32 for c in group) or group.endswith('.'):
-            raise ValueError('字幕组不能包含路径符号、方括号或非法字符，且不能超过 120 字')
+            raise ValueError('发布组不能包含路径符号、方括号或非法字符，且不能超过 120 字')
         context = plan['context']
         if group != (context.get('subtitle_group') or ''):
             if context.get('layout_migration'):
-                raise ValueError('目录迁移方案不能修改字幕组')
+                raise ValueError('目录迁移方案不能修改发布组')
             context.setdefault('original_subtitle_group', context.get('subtitle_group') or '')
             context['subtitle_group'] = group
             context.setdefault('task_metadata', {})['subtitle_group'] = group
@@ -293,8 +293,19 @@ def check_saved_plan(task_id, revision, rows, *, collect_errors=False, subtitle_
     worker.mode = plan['mode']
     previous = worker._load_previous_targets(worker.record_path)
     issues = [{'reason': message, 'sources': [source], 'target': ''} for source, message in row_errors.items()] + worker.preflight(previous)
-    plan['draft_rows'] = rows
-    _write(_path(task_id), plan)
+    if not issues and plan['context'].get('layout') == 'bangumi' and not plan['context'].get('layout_migration'):
+        from .subject_tasks import split_completed_native_task
+        task_path = TASK_PATH / f'{task_id}.json'
+        candidate = {**json.loads(task_path.read_bytes()), **plan['context'].get('task_metadata', {})}
+        if candidate.get('layout') == 'bangumi':
+            try:
+                split_completed_native_task(task_path, worker.record_path, plan['context'], task=candidate,
+                    record={'entries': {str(s): {'target': str(t)} for s, t in mapping.items()}}, dry_run=True)
+            except (OSError, ValueError) as error:
+                issues.append({'reason': str(error), 'sources': [], 'target': ''})
+    if persist:
+        plan['draft_rows'] = rows
+        _write(_path(task_id), plan)
     # Fingerprint the reviewed decisions. Execution always checks the disk again.
     token = hashlib.sha256(json.dumps({'rows': rows, 'subtitle_group': plan['context'].get('subtitle_group') or ''}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     preview = []
@@ -307,11 +318,14 @@ def check_saved_plan(task_id, revision, rows, *, collect_errors=False, subtitle_
             size = target.stat().st_size if exists and target.is_file() else None
         except OSError:
             size = None
+        ownership = getattr(worker, 'ownership_preview', {})
+        replacing = (path_key(source) in ownership.get('replaced_sources', set())
+                     or target in ownership.get('obsolete', set()))
         preview.append({'source': str(source), 'target': str(target),
                         'source_label': str(source.relative_to(source_base)) if source.is_relative_to(source_base) else source.name,
                         'target_label': str(target.relative_to(output_base)) if output_base and target.is_relative_to(output_base) else str(target),
                         'existing': f'已有文件 · {size:,} 字节' if size is not None else ('已占用' if exists else '空闲'),
-                        'action': '同源跳过' if worker._is_reusable_existing_target(source, target) else '执行'})
+                        'action': '同源跳过' if worker._is_reusable_existing_target(source, target) else '替换旧映射' if replacing else '执行'})
     for source in sorted(skipped):
         target = plan['mapping'].get(str(source), '')
         preview.append({'source': str(source), 'target': target,
@@ -335,12 +349,28 @@ def desktop_review_plan(task_id):
     return plan
 
 
-def execute_saved_plan(task_id, revision, rows, token):
+def execute_saved_plan(task_id, revision, rows, token, *, changed_tasks=None):
     checked = check_saved_plan(task_id, revision, rows)
     if checked['token'] != token:
         raise ValueError('调整已改变，请先重新检查')
     task_path = TASK_PATH / f'{task_id}.json'
     task = json.loads(task_path.read_text(encoding='utf-8'))
+    candidate = {**task, **checked['plan']['context'].get('task_metadata', {}), 'error': None}
+    if (not checked['issues'] and candidate.get('layout') == 'bangumi'
+            and not checked['plan']['context'].get('layout_migration')):
+        from .subject_tasks import split_completed_native_task
+        completed = {**checked['plan'], 'state': 'completed', 'decisions': rows}
+        candidate.update(file_decisions=rows, file_plan_context=task_context(candidate),
+                         skipped_files=[str(p) for p in checked['skipped']])
+
+        def commit(record):
+            ids = split_completed_native_task(task_path, checked['worker'].record_path,
+                checked['plan']['context'], task=candidate, record=record,
+                extra_changes={_path(task_id): completed})
+            if changed_tasks is not None:
+                changed_tasks.extend(ids)
+
+        return checked['worker'].trans_file(commit=commit)
     result = format_report(checked['issues']) if checked['issues'] else checked['worker'].trans_file()
     if isinstance(result, str) and checked['plan']['context'].get('layout_migration'):
         return result
@@ -358,7 +388,9 @@ def execute_saved_plan(task_id, revision, rows, token):
     _write(task_path, task)
     if not isinstance(result, str) and task.get('layout') == 'bangumi':
         from .subject_tasks import split_completed_native_task
-        split_completed_native_task(task_path, checked['worker'].record_path, checked['plan']['context'])
+        split_tasks = split_completed_native_task(task_path, checked['worker'].record_path, checked['plan']['context'])
+        if changed_tasks is not None:
+            changed_tasks.extend(split_tasks)
     return result
 
 

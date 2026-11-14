@@ -158,6 +158,8 @@ def execute(body, *, recycle=recycle_batch):
     for row in planned:
         for target in dict.fromkeys((row['original'], row['target'], *([row['mirror']] if row.get('mirror') else []))):
             if os.path.lexists(target):
+                if body.get('no_replace'):
+                    raise ValueError('目标字幕已存在，请重新预览；复用字幕不会覆盖文件：' + str(target))
                 if Path(target).is_dir():
                     raise ValueError('字幕目标是目录，无法替换：' + target)
                 # Confirming the import replaces exact name collisions in place.

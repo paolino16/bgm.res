@@ -32,6 +32,8 @@ app.whenReady().then(async()=>{
    fs.writeFileSync(path.join(out,theme+'-'+width+'.png'),(await win.webContents.capturePage()).toPNG());
   }
   assert.equal(await js(`document.querySelectorAll('[aria-label="鉴赏"]')[1].disabled`),true);
+   assert.equal(await js(`[...document.querySelector('.chapter-actions').children].map(button=>button.dataset.tooltip).join('|')==='播放|拉片|评论|看过|看到'`),true,'chapter action tooltips are concise');
+   assert.equal(await js(`(()=>{const actions=document.querySelector('.chapter-actions').children;return actions[3].dataset.uiIcon==='eye'&&actions[4].dataset.uiIcon==='checks';})()`),true,'watched and watched-through actions use distinct icons');
   await js(`document.querySelector('[aria-label="鉴赏"]').click();new Promise(r=>setTimeout(r,20))`);
   assert.equal(await js(`calls.some(c=>c.channel==='cadensview:open'&&c.body.id==='WorkSaveNo1'&&c.body.path==='D:/中文 视频.mkv')`),true);
   await js(`fail='下载失败，请重试';[...document.querySelectorAll('.cadensview-settings button')].find(b=>b.textContent==='下载更新').click();new Promise(r=>setTimeout(r,30))`);

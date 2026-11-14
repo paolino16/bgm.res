@@ -6,7 +6,6 @@ const {pipeline}=require('node:stream/promises');
 const {Transform}=require('node:stream');
 const {createHash,randomUUID}=require('node:crypto');
 const run=promisify(execFile);
-const DEFAULT_EXE='F:\\softwares\\CadensView-0.1.0-win-x64\\CadensView.exe';
 const VERSIONS_ROOT='F:\\softwares\\CadensView\\versions';
 const RELEASES='https://github.com/dddkkw/CadensView/releases';
 function version(value){return String(value||'').match(/^v?(\d+)\.(\d+)\.(\d+)$/)?.slice(1).map(Number)||null;}
@@ -98,6 +97,11 @@ async function applyAnalysisDefaults(exe){
   try{await fs.writeFile(backup,source,{flag:'wx'});}catch(error){if(error.code!=='EEXIST')throw error;}
   await fs.writeFile(file,modified);
 }
+async function applyPerformanceDefaults(exe){
+  const python=path.join(path.dirname(exe),'worker','python.exe');
+  const {stdout}=await run(python,['-X','utf8',path.join(__dirname,'cadensview-performance.py'),exe],{windowsHide:true,timeout:30000,maxBuffer:2*1024*1024});
+  return JSON.parse(stdout.trim());
+}
 async function launch(exe,file,onExit,{spawnProcess=spawn,prepare=prepareLaunchExecutable}={}){
  const entry=await prepare(exe);
  return new Promise((resolve,reject)=>{
@@ -106,12 +110,12 @@ async function launch(exe,file,onExit,{spawnProcess=spawn,prepare=prepareLaunchE
  });
 }
 class CadensView {
-  constructor({store,directory,versionsRoot=path.join(directory,'cadensview','versions'),notify=()=>{},latest=latestRelease,downloadFile=download,extractFile=extract,isRunning=running,launchFile=launch}){
-    Object.assign(this,{store,directory,versionsRoot,notify,latest,downloadFile,extractFile,isRunning,launchFile});this.active=new Set();this.launches=new Map();this.progress=null;
+  constructor({store,directory,versionsRoot=path.join(directory,'cadensview','versions'),notify=()=>{},latest=latestRelease,downloadFile=download,extractFile=extract,isRunning=running,launchFile=launch,adaptPerformance=applyPerformanceDefaults}){
+    Object.assign(this,{store,directory,versionsRoot,notify,latest,downloadFile,extractFile,isRunning,launchFile,adaptPerformance});this.ownerId=createHash('sha256').update(path.resolve(directory).toLowerCase()).digest('hex');this.active=new Set();this.launches=new Map();this.progress=null;
   }
-  config(){return {path:DEFAULT_EXE,automatic:true,...this.store.get('CadensView',{})};}
+  config(){return {path:'',automatic:true,...this.store.get('CadensView',{})};}
   save(changes){this.store.set('CadensView',{...this.config(),...changes});}
-  async status(){const cfg=this.config();let info;try{info=await executableInfo(cfg.path);}catch(e){info={path:cfg.path,version:'',error:e.message};}return {...info,automatic:cfg.automatic,latest:cfg.latest,pending:cfg.pending,previous:cfg.previous,checkedAt:cfg.checkedAt,checkError:cfg.checkError||'',cleanupError:cfg.cleanupError||'',progress:this.progress};}
+  async status(){const cfg=this.config();let info={path:'',version:''};if(cfg.path)try{info=await executableInfo(cfg.path);}catch(e){info={path:cfg.path,version:'',error:e.message};}return {...info,automatic:cfg.automatic,latest:cfg.latest,pending:cfg.pending,previous:cfg.previous,checkedAt:cfg.checkedAt,checkError:cfg.checkError||'',cleanupError:cfg.cleanupError||'',progress:this.progress};}
   pruneVersions(){
     if(this.pruning)return this.pruning;
     this.pruning=this.doPruneVersions().catch(error=>{
@@ -135,6 +139,11 @@ class CadensView {
       if(!match||!entry.isDirectory()||entry.isSymbolicLink())continue;
       const candidate=path.join(root,entry.name),resolved=await fs.realpath(candidate);
       if(identity(path.dirname(resolved))!==identity(root)||identity(resolved)!==identity(candidate))continue;
+      // The versions root can be shared by installed, linked and test profiles.
+      // A profile may only prune packages that it installed itself. Historical
+      // packages without an owner marker are deliberately retained.
+      const owner=await fs.readFile(path.join(candidate,'.bgm-owner'),'utf8').catch(error=>{if(error.code==='ENOENT')return '';throw error;});
+      if(owner.trim()!==this.ownerId)continue;
       const cfg=this.config();if(this.installing||cfg.pending)return;
       const references=[cfg.path,cfg.previous?.path].filter(Boolean);
       const realReferences=await Promise.all(references.map(file=>fs.realpath(file).catch(()=>file)));
@@ -178,6 +187,7 @@ class CadensView {
       try{await this.applyPending();}catch(error){this.save({pending:null});this.notify({event:'warning',message:'新版切换失败，继续使用当前版本：'+error.message});}
       const info=await executableInfo(this.config().path);
       await applyAnalysisDefaults(info.path);
+      try{const adapted=await this.adaptPerformance(info.path);if(adapted?.needs_restart)this.notify({event:'warning',message:'镜头分析速度优化已应用；索引优化需完全关闭 CadensView 后重新打开生效。'});}catch{this.notify({event:'warning',message:'本次沿用原性能设置；完全关闭 CadensView 后重新打开可重试速度优化。'});}
       this.active.add(key);
       try{await this.launchFile(info.path,file,()=>{this.active.delete(key);this.applyPending().catch(()=>{});});}catch(e){this.active.delete(key);throw e;}
       // Never block opening a video on network requests.
@@ -205,7 +215,9 @@ class CadensView {
       if(manifest.version!==release.version||candidate.version!==release.version)throw Error('更新包版本不符');
       if(!(await fs.stat(path.join(path.dirname(exe),'_internal'))).isDirectory())throw Error('更新包缺少运行环境');
       await applyAnalysisDefaults(exe);
+      try{await this.adaptPerformance(exe);}catch{this.notify({event:'warning',message:'新版已验证，但速度优化暂未应用，将保留原性能设置。'});}
       const target=path.join(root,release.version+'-'+randomUUID());await fs.rename(path.dirname(exe),target);
+      await fs.writeFile(path.join(target,'.bgm-owner'),this.ownerId,{flag:'wx'});
       const finalExe=path.join(target,'CadensView.exe');
       this.save({pending:{path:finalExe,version:release.version}});
       await this.applyPending();this.progress=null;const state=await this.status();this.notify({...state,event:'installed'});return state;
@@ -241,4 +253,4 @@ function register({ipcMain,app,sysdata,getWork,versionsRoot=VERSIONS_ROOT}){
   maintain();const timer=setInterval(maintain,15000);timer.unref();
   app.once('will-quit',()=>clearInterval(timer));return manager;
 }
-module.exports={CadensView,register,newer,releaseInfo,executableInfo,latestRelease,download,findExecutable,extract,prepareLaunchExecutable,launch,VERSIONS_ROOT,applyAnalysisDefaults};
+module.exports={CadensView,register,newer,releaseInfo,executableInfo,latestRelease,download,findExecutable,extract,prepareLaunchExecutable,launch,VERSIONS_ROOT,applyAnalysisDefaults,applyPerformanceDefaults};

@@ -48,12 +48,12 @@ test('filter waits for decoded covers, cancels obsolete requests, and bounds slo
   appendChild(child){this.insertBefore(child,null);},insertBefore(child,next){child.remove();child.parent=this;const index=this.children.indexOf(next);this.children.splice(index<0?this.children.length:index,0,child);},
   remove(){if(this.parent)this.parent.children.splice(this.parent.children.indexOf(this),1);this.parent=null;},contains(){return false;},addEventListener(){},removeEventListener(){},getBoundingClientRect(){return {top:0};}};}
  const root=element(),viewport=element();
- const window={getComputedStyle:()=>({getPropertyValue:()=>152,columnGap:'20',rowGap:'26'}),requestAnimationFrame(){},cancelAnimationFrame(){},setTimeout(fn){timers.set(++sequence,fn);return sequence;},clearTimeout(id){timers.delete(id);}};
+ const window={getComputedStyle:()=>({getPropertyValue:()=>152,columnGap:'20',rowGap:'26'}),requestAnimationFrame(){},cancelAnimationFrame(){},setTimeout(fn,delay){assert.ok(delay<=50);timers.set(++sequence,fn);return sequence;},clearTimeout(id){timers.delete(id);}};
  const instance=mount({root,viewport,items:['old'],renderItem:item=>{const card=element();card.item=item;card.querySelectorAll=()=>item==='old'?[]:[{complete:false,decode:()=>new Promise(resolve=>decoders.set(item,resolve))}];return card;},releaseItem:card=>released.push(card),window,ResizeObserver:class{observe(){}disconnect(){}}});
  const old=root.children[0].children[0];
  const pending=instance.setItems(['first']);assert.equal(root.children[0].children[0],old);
- const latest=instance.setItems(['latest']);decoders.get('first')();await pending;assert.equal(root.children[0].children[0],old);
+ const latest=instance.setItems(['latest']);await pending;assert.equal(root.children[0].children[0],old);
  decoders.get('latest')();await latest;assert.equal(root.children[0].children[0].item,'latest');assert.ok(released.some(card=>card.item==='first'));assert.equal(timers.size,0);
- const slow=instance.setItems(['slow']);assert.equal(root.children[0].children[0].item,'latest');[...timers.values()][0]();assert.equal(root.children[0].children[0].item,'slow');decoders.get('slow')();await slow;
- const closing=instance.setItems(['closing']);instance.destroy();decoders.get('closing')();await closing;assert.equal(root.children.length,0);assert.equal(timers.size,0);
+ const slow=instance.setItems(['slow']);assert.equal(root.children[0].children[0].item,'latest');[...timers.values()][0]();await slow;assert.equal(root.children[0].children[0].item,'slow');
+ const closing=instance.setItems(['closing']);instance.destroy();await closing;assert.equal(root.children.length,0);assert.equal(timers.size,0);
 });

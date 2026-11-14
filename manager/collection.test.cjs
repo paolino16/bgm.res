@@ -4,7 +4,7 @@ const file=path.resolve('Show [Group].mkv');
 test('combined file covers both chapters, counts as main content and keeps watch state across refresh',()=>{
  const group={id:'42',title:'Show',files:[{path:file,collection:true,episodeIds:['101','102'],type:0,availability:'available'}]};
  let work=core.mergeWork(group,{},'WorkSaveNo1');assert.ok(work.EPDetails.EP1.Collection);assert.equal(work.RenameBinding.resources.length,0);
- const report=regularChapters(work,[{id:101,type:0,sort:1},{id:102,type:0,sort:2}]);assert.equal(report.missing.length,0);assert.equal(report.unmatchedSlots.length,0);assert.equal(report.rows[1].usable[0].path,file);
+ const report=regularChapters(work,[{id:101,type:0,sort:1},{id:102,type:0,sort:2}]);assert.equal(report.missing.length,0);assert.equal(report.unmatchedSlots.length,0);assert.equal(report.rows[1].usable[0].path,file);assert.ok(report.rows.every(row=>row.coveredByCollection));
  assert.deepEqual(filesOf(work),[file]);assert.deepEqual(watchedThrough(work,'EP1'),{'EPDetails.EP1.Condition':'Watched'});
  work.EPDetails.EP1.Condition='Watched';work=core.mergeWork(group,work,'WorkSaveNo1');assert.equal(work.EPDetails.EP1.Condition,'Watched');
 });

@@ -6,6 +6,9 @@ const {execFile,spawn}=require('node:child_process');
 const {promisify}=require('node:util');
 const {episodePath,subtitleGroup}=require('./desktop-actions.cjs');
 const key=file=>path.resolve(file).toLowerCase();
+let sessionBridge=null;
+function setSessionBridge(value){sessionBridge=value||null;}
+function isMpcHc(executable){return /^(?:mpc-hc(?:64)?|mplayerc(?:64)?)\.exe$/i.test(path.basename(String(executable||'')));}
 
 function regularPlaylist(work,current){
   const known=new Map((work.RenameBinding?.files||[]).map(file=>[key(file.path),file.availability]));
@@ -15,11 +18,13 @@ function regularPlaylist(work,current){
     .sort((a,b)=>Number(a[1].EpisodeNumber??a[1].LocalIndex??a[0].slice(2))-Number(b[1].EpisodeNumber??b[1].LocalIndex??b[0].slice(2)));
   if(!slots.some(([,slot])=>candidates(slot).some(file=>key(file.path)===key(current))))return [current];
   const group=subtitleGroup(work,current).toLowerCase(),files=[],seen=new Set();
+  const catalog=work.MediaCatalog,selectedVersion=catalog?.videoAssets.find(v=>key(v.path)===key(current))?.videoVersionId;
   for(const [,slot]of slots){
-    const versions=candidates(slot),chosen=versions.find(file=>key(file.path)===key(current))||versions.find(file=>{
+    const versions=candidates(slot),catalogPath=catalog&&require('./media-catalog.cjs').pickVideo(catalog,versions.map(f=>f.path),selectedVersion);
+    const chosen=versions.find(file=>key(file.path)===key(current))||(catalog?versions.find(file=>file.path===catalogPath):versions.find(file=>{
       const status=file.availability||known.get(key(file.path))||slot.availability;
       return (!status||status==='available')&&subtitleGroup(work,file.path).toLowerCase()===group;
-    });
+    }));
     if(chosen&&!seen.has(key(chosen.path))){seen.add(key(chosen.path));files.push(chosen.path);}
   }
   const start=files.findIndex(file=>key(file)===key(current));
@@ -41,9 +46,9 @@ async function associatedPlayer(file,{run=promisify(execFile)}={}){
   }catch{return null;}
 }
 
-function launchPlayer(executable,playlist){return new Promise((resolve,reject)=>{
-  const child=spawn(executable,[playlist],{detached:true,stdio:'ignore',windowsHide:true});
-  child.once('error',reject);child.once('spawn',()=>{child.unref();resolve();});
+function launchPlayer(executable,target,extraArgs=[]){return new Promise((resolve,reject)=>{
+  const child=spawn(executable,[target,...extraArgs],{detached:true,stdio:'ignore',windowsHide:true});
+  child.once('error',reject);child.once('spawn',()=>{const pid=child.pid;child.unref();resolve({pid});});
 });}
 
 async function play({work,file,directory,shell,platform=process.platform,resolvePlayer=associatedPlayer,launch=launchPlayer}){
@@ -51,7 +56,7 @@ async function play({work,file,directory,shell,platform=process.platform,resolve
   const files=(await Promise.all(regularPlaylist(work,file).map(async file=>{
     try{const stat=await fs.stat(file);return stat.isFile()&&stat.size?file:null;}catch{return null;}
   }))).filter(Boolean);
-  if(files.length<=1){const error=await shell.openPath(file);if(error)throw Error(error);return {files:[file]};}
+  if(files.length<=1){const player=platform==='win32'&&sessionBridge?await resolvePlayer(file):null;if(player)await launch(player,file,isMpcHc(player)?sessionBridge.launchArguments?.()||[]:[]);else{const error=await shell.openPath(file);if(error)throw Error(error);}const result={files:[file]};sessionBridge?.recordManaged?.({workId:work.WorkSaveNo,file,files:result.files});return result;}
   if(files.some(file=>/[\r\n]/.test(file)))throw Error('文件名包含换行，无法生成播放列表');
   const content='\uFEFF#EXTM3U\r\n'+files.map(file=>path.resolve(file)).join('\r\n')+'\r\n';
   const folder=path.join(directory,'playlists');await fs.mkdir(folder,{recursive:true});
@@ -59,8 +64,8 @@ async function play({work,file,directory,shell,platform=process.platform,resolve
   await fs.writeFile(playlist,content,'utf8');
   // Playlist extensions may belong to a different player than the video itself.
   const player=platform==='win32'?await resolvePlayer(file):null;
-  if(player)await launch(player,playlist);
+  if(player)await launch(player,playlist,isMpcHc(player)?sessionBridge?.launchArguments?.()||[]:[]);
   else{const error=await shell.openPath(playlist);if(error)throw Error(error);}
-  return {files,playlist};
+  const result={files,playlist};sessionBridge?.recordManaged?.({workId:work.WorkSaveNo,file,files,playlist});return result;
 }
-module.exports={regularPlaylist,associatedPlayer,play};
+module.exports={regularPlaylist,associatedPlayer,launchPlayer,play,setSessionBridge,isMpcHc};

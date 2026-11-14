@@ -1,7 +1,7 @@
 'use strict';
 const path=require('node:path');
 const languages={chs:'简中',cht:'繁中',sc:'简中',tc:'繁中',jpsc:'简日',jptc:'繁日',zh:'中文',ja:'日语',jpn:'日语',en:'英语',eng:'英语'};
-function label(suffix){const parts=String(suffix||'').split('.');return suffix?[languages[parts[0].toLowerCase()]||parts[0],...parts.slice(1)].join(' · '):'未命名版本';}
+function label(suffix){const parts=String(suffix||'').split('.');return suffix?[languages[parts[0].toLowerCase()]||parts[0],...parts.slice(1)].join(' · '):'默认外挂';}
 function groups(report){
   const result=new Map();
   for(const file of report?.files||[])for(const value of file.external||[]){
@@ -13,7 +13,7 @@ function groups(report){
 }
 function coverage(videos,context,report){
   const selected=new Set(videos.map(value=>path.resolve(value).toLowerCase())),chapters=context?.chapters||[];
-  if(chapters.length){const covered=chapters.filter(chapter=>chapter.videos.some(video=>selected.has(path.resolve(video).toLowerCase()))).length;return covered+' / '+chapters.length+' 集'+(videos.length>covered?' · '+videos.length+' 个视频版本':'');}
-  return videos.length+' / '+(report?.files?.length||0)+' 个视频版本';
+  if(chapters.length){const covered=chapters.filter(chapter=>chapter.videos.some(video=>selected.has(path.resolve(video).toLowerCase()))).length;return covered+' / '+chapters.length+' 集'+(videos.length>covered?' · '+videos.length+' 个视频':'');}
+  return videos.length+' / '+(report?.files?.length||0)+' 个视频';
 }
 module.exports={label,groups,coverage};

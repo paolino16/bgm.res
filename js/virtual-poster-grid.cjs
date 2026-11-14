@@ -74,14 +74,26 @@ function mount({root,viewport,items,renderItem,releaseItem,onCommit=()=>{},windo
       for(const img of card.querySelectorAll?.('img')||[])if(img.decode&&(!img.complete||!img.naturalWidth))loading.push(img.decode().catch(()=>{}));
     }
     if(!loading.length){applyItems(next,prepared);return;}
-    // Keep the current grid painted until the incoming covers can be displayed.
-    // Slow/unreachable covers must not block filtering indefinitely.
+    // Give cached covers a brief chance to decode before swapping the rows.
+    // Slow covers continue loading in the mounted cards.
     let settled=false,timer;
-    const cancel=()=>{if(settled)return;settled=true;window.clearTimeout(timer);for(const card of prepared.values())releaseItem(card);cancelPreparation=null;};
-    const commit=()=>{if(settled)return;settled=true;window.clearTimeout(timer);cancelPreparation=null;applyItems(next,prepared);};
+    let resolve,reject;
+    const applied=new Promise((done,fail)=>{resolve=done;reject=fail;});
+    const cancel=()=>{
+      if(settled)return;
+      settled=true;window.clearTimeout(timer);cancelPreparation=null;
+      for(const card of prepared.values())releaseItem(card);
+      resolve();
+    };
+    const commit=()=>{
+      if(settled)return;
+      settled=true;window.clearTimeout(timer);cancelPreparation=null;
+      try{applyItems(next,prepared);resolve();}catch(error){reject(error);}
+    };
     cancelPreparation=cancel;
-    timer=window.setTimeout(commit,1500);
-    return Promise.all(loading).then(commit);
+    timer=window.setTimeout(commit,50);
+    void Promise.all(loading).then(commit);
+    return applied;
   },refresh(){cancelPreparation?.();measure({preserveAnchor:true});if(requestedItems!==items)this.setItems(requestedItems);},destroy(){cancelPreparation?.();destroyed=true;observer.disconnect();viewport.removeEventListener('scroll',schedule);root.removeEventListener('focusout',schedule);if(frame)window.cancelAnimationFrame(frame);for(const row of rows.values())release(row);rows.clear();}};
 }
 module.exports={geometry,range,mount};

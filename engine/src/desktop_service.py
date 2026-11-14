@@ -63,7 +63,7 @@ class Lifecycle:
 
     def active_jobs(self):
         """Both waiting and executing work keep the service alive."""
-        return sum(job['state'] in {'queued', 'running'} for job in self.jobs.values())
+        return sum(job['state'] in {'queued', 'running', 'cancelling'} for job in self.jobs.values())
 
     def tick(self):
         self.owners = {pid for pid in self.owners if process_alive(pid)}

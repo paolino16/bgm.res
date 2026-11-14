@@ -36,15 +36,15 @@ app.whenReady().then(async()=>{
   for(const theme of ['codex-dark','codex-light'])for(const width of [1200,760]){win.setSize(width,900);await js(`appearance.applyTheme(document,'${theme}');new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);assert.equal(await js(`document.querySelector('#content').scrollWidth<=document.querySelector('#content').clientWidth+1`),true);fs.writeFileSync(path.join(out,'collision-'+theme+'-'+width+'.png'),(await win.webContents.capturePage()).toPNG());}
   await js(`document.querySelector('[data-subtitle-execute]').click();new Promise(resolve=>setTimeout(resolve,100))`);
   assert.equal(await js(`calls.some(call=>call.body?.action==='subtitle-manage'&&call.body.body.mode==='add'&&call.body.body.rows.every(row=>row.suffix==='chs.字幕组A'))`),true);
-  await js(`document.querySelectorAll('[aria-label="替换字幕版本"]')[0].click();document.querySelector('[aria-label="选择字幕文件"]').click();new Promise(resolve=>setTimeout(resolve,50))`);
+  await js(`document.querySelectorAll('[aria-label="替换外挂字幕"]')[0].click();document.querySelector('[aria-label="选择字幕文件"]').click();new Promise(resolve=>setTimeout(resolve,50))`);
   await js(`document.querySelector('.subtitle-source-controls .primary').click();new Promise(resolve=>setTimeout(resolve,100))`);
   assert.equal(await js(`document.querySelector('[aria-label="导入方式"]').value==='replace'&&!document.querySelector('.subtitle-match-details').open&&!document.querySelector('[data-subtitle-execute]').disabled`),true);
   await js(`const language=document.querySelector('[aria-label="批量字幕语言"]');language.value='chs';language.dispatchEvent(new Event('change'));const group=document.querySelector('[aria-label="批量字幕组"]');group.value='字幕组B';group.dispatchEvent(new Event('input'));document.querySelector('[aria-label="应用字幕后缀"]').click();document.querySelector('.subtitle-inbox-list').hidden=true;document.querySelector('.subtitle-import-compact').scrollIntoView({block:'start'});void 0`);
   for(const width of [1200,760]){win.setSize(width,900);await js(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);assert.equal(await js(`document.querySelector('#content').scrollWidth<=document.querySelector('#content').clientWidth+1`),true);fs.writeFileSync(path.join(out,'import-'+width+'.png'),(await win.webContents.capturePage()).toPNG());}
   await js(`document.querySelector('[data-subtitle-execute]').click();new Promise(resolve=>setTimeout(resolve,100))`);
   assert.equal(await js(`calls.some(call=>call.body?.action==='subtitle-manage'&&call.body.body.mode==='replace'&&call.body.body.rows.length===12&&call.body.body.rows.every(row=>row.suffix==='chs.字幕组B'))`),true);
-  await js(`document.querySelector('[aria-label="移除字幕版本"]').click();new Promise(resolve=>setTimeout(resolve,100))`);
+  await js(`document.querySelector('[aria-label="移除外挂字幕"]').click();new Promise(resolve=>setTimeout(resolve,100))`);
   assert.equal(await js(`document.querySelectorAll('.subtitle-version').length===1&&calls.some(call=>call.body?.action==='subtitle-manage'&&call.body.body.mode==='remove')`),true);
   console.log('Grouped versions, dark/light desktop/narrow layouts, inbox continuation, batch suffix, replacement and removal passed.');
  }finally{win.destroy();app.quit();}
-}).catch(error=>{console.error(error);app.exit(1);});
+}).catch(error=>{fs.writeFileSync(path.join(out,'failure.txt'),error.stack||String(error));console.error(error);app.exit(1);});

@@ -163,26 +163,83 @@ class ResolutionTests(unittest.TestCase):
         return sorted(copy.deepcopy(self.plan['rows']), key=lambda r: (
             0 if r['source'] == str(self.a) else 1 if r['source'] == str(self.b) else 2, r['source']))
 
-    def test_human_confirmation_metadata_is_saved_without_retargeting_or_bypassing_conflict(self):
+    def test_manual_mapping_metadata_is_saved_without_retargeting_or_bypassing_conflict(self):
         rows = self.rows()
         before = self.check(rows)
         rows[0]['manual_mapping'] = True
-        rows[0]['mapping_confirmation'] = 'accepted-current-mapping'
         checked = self.check(rows)
         self.assertEqual(checked['mapping'], before['mapping'])
         self.assertEqual(checked['issues'], before['issues'])
+
         self.assertTrue(checked['issues'])
         self.assertNotEqual(checked['token'], before['token'])
         saved = plans.load_plan('task')['draft_rows']
-        self.assertEqual(saved[0]['mapping_confirmation'], 'accepted-current-mapping')
+        self.assertTrue(saved[0]['manual_mapping'])
         self.assertFalse(self.target.exists())
         self.assertTrue(self.a.exists())
         with self.assertRaisesRegex(ValueError, '调整已改变'):
             plans.execute_saved_plan('task', self.plan['revision'], rows, before['token'])
         self.assertFalse(self.target.exists())
 
+    def test_background_check_explicitly_saves_manual_draft_without_executing_files(self):
+        from src.integration_api import perform
+        rows = self.rows()
+        rows[1]['episode'] = 2
+        rows[1]['manual_mapping'] = True
+        body = {'id': 'task', 'revision': self.plan['revision'], 'rows': rows,
+                'preview_only': True, 'save_draft': True}
+        checked = perform('check', body)
+        self.assertEqual(checked['issues'], [])
+        self.assertEqual(plans.load_plan('task')['draft_rows'], rows)
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self.a.exists())
+        rows = copy.deepcopy(rows)
+        rows[1]['filename'] = 'unsaved-preview'
+        perform('check', {**body, 'rows': rows, 'save_draft': False})
+        self.assertNotEqual(plans.load_plan('task')['draft_rows'], rows)
+
     def check(self, rows):
         return plans.check_saved_plan('task', self.plan['revision'], rows)
+
+    def test_extra_uses_selected_subject_directory_and_persists_owner(self):
+        other = self.root / 'other-work'
+        self.plan['context'].update(layout='bangumi', subject_id='42', task_metadata={},
+                                    episodes=[{'id': 11, 'type': 0, 'sort': 1}],
+                                    subjects={'43': {'name': 'Other OVA', 'work_path': str(other), 'episodes': []}})
+        plans._write(plans._path('task'), self.plan)
+        rows = self.rows()
+        rows[0].update(subject_id='43', category='extra', episode_id=None, episode_ids=[], manual_mapping=True)
+        rows[1]['skip'] = True
+        checked = plans.check_saved_plan('task', self.plan['revision'], rows, collect_errors=True)
+        self.assertEqual(checked['issues'], [])
+        self.assertEqual(checked['mapping'][self.a], other / 'Extras' / self.a.name)
+        saved = plans.load_plan('task')
+        self.assertEqual(saved['draft_rows'][0]['subject_id'], '43')
+        binding = next(b for b in saved['context']['bindings'] if b['source'] == str(self.a))
+        self.assertEqual(binding['subject_id'], '43')
+        self.assertEqual(binding['category'], 'extra')
+        self.assertFalse(other.exists())
+
+    def test_live_preview_retargets_collection_episode_and_extra_without_saving(self):
+        self.plan['context'].update(layout='bangumi', subject_id='42', task_metadata={},
+                                    episodes=[{'id': 11, 'type': 0, 'sort': 1},
+                                              {'id': 12, 'type': 0, 'sort': 2}])
+        plans._write(plans._path('task'), self.plan)
+        original = plans._path('task').read_bytes()
+        rows = self.rows()
+        rows[1]['skip'] = True
+        for category, ids, expected in [
+                ('collection', [11, 12], self.work / '合集' / 'Example EP01-02 [Group].mkv'),
+                ('episode', [11], self.work / 'Example EP01 [Group].mkv'),
+                ('extra', [], self.work / 'Extras' / self.a.name)]:
+            rows[0].update(category=category, subject_id='42',
+                           episode_id=ids[0] if len(ids) == 1 else None,
+                           episode_ids=ids if len(ids) > 1 else [])
+            checked = plans.check_saved_plan('task', self.plan['revision'], rows,
+                                             collect_errors=True, subtitle_group='Group', persist=False)
+            self.assertEqual(checked['mapping'][self.a], expected)
+            self.assertEqual(plans._path('task').read_bytes(), original)
+            self.assertFalse(expected.exists())
 
     def apply(self, rows):
         checked = self.check(rows)

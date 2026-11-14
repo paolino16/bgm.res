@@ -1,5 +1,10 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),path=require('node:path');
-const {chapterBindings}=require('../js/subtitle-matching.cjs');
+const {chapterBindings,videoVersions}=require('../js/subtitle-matching.cjs');
+test('video editions group by release group and directory across chapter tasks',()=>{
+ const old=path.resolve('media/Show EP01 [Old].mkv'),old2=path.resolve('media/Show EP02 [Old].mkv'),fresh=path.resolve('media/Show EP01 [New].mkv');
+ const versions=videoVersions({EPDetails:{EP1:{Versions:[{path:old},{path:fresh}]},EP2:{Versions:[{path:old2}]}}});
+ assert.equal(versions.length,2);assert.equal(versions[0].label,'Old');assert.deepEqual(versions[0].videos,[old,old2]);assert.deepEqual(versions[1].videos,[fresh]);
+});
 test('displayed library EP numbers and all versions take precedence over filenames and list positions',()=>{
   const first=path.resolve('media/wrong EP99.mkv'),second=path.resolve('media/no-number.mkv');
   const chapters=chapterBindings({URL:path.dirname(first),EPDetails:{

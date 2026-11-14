@@ -8,6 +8,20 @@ from src.utils.title_matching import title_score
 
 
 class HistoricalIdentityTests(unittest.TestCase):
+    def test_two_bracket_release_uses_title_without_group_or_brackets(self):
+        worker = Rename.__new__(Rename)
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, title in (
+                ('[AI-Raws][A Hundred Scenes of Awajima]', 'A Hundred Scenes of Awajima'),
+                ('[AI-Raws] [A Hundred Scenes of Awajima]', 'A Hundred Scenes of Awajima'),
+                ('[Group][\u6de1\u5cf6\u767e\u666f]', '\u6de1\u5cf6\u767e\u666f'),
+            ):
+                with self.subTest(name=name):
+                    folder = Path(tmp) / name
+                    folder.mkdir()
+                    self.assertEqual(worker.build_search_candidates(folder), [(title, 0)])
+                    self.assertEqual(worker.get_subtitle_group(folder), name[1:name.index(']')])
+
     def test_query_separates_release_descriptors_and_year(self):
         worker = Rename.__new__(Rename)
         with tempfile.TemporaryDirectory() as tmp:

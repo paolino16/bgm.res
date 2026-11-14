@@ -24,12 +24,17 @@ class Trans:
         self.skipped_sources = set(skipped_sources)
         self.save_plan = save_plan
         self.record_path = RECORD_PATH / f'{uuid}.json'
+        self._ownership_change = None
 
     def preflight(self, previous_targets):
         mirrors = [(source, self._build_mirror_target_path(source, target))
                    for source, target in self.R.items()
                    if self.mode == '链接' and self._should_use_mirror_link(source, target)]
         try:
+            from .ownership_transfer import replacement
+            change = self._ownership_change or replacement(self)
+            self.ownership_preview = change
+            previous_targets = previous_targets | change['obsolete']
             selected = None
             if 'source_files' in self.plan_context:
                 selected = set(map(Path, self.plan_context['source_files']))
@@ -41,8 +46,8 @@ class Trans:
             return inspect_plan(self.R, previous_targets, self.mode, videos=videos,
                                 mirrors=mirrors, reusable=self._is_reusable_existing_target,
                                 allow_empty=bool(self.skipped_sources))
-        except OSError as exc:
-            return [{'reason': f'无法完整扫描源目录：{exc}',
+        except (OSError, ValueError) as exc:
+            return [{'reason': f'无法检查整理方案：{exc}',
                      'sources': [str(self.source_root)], 'target': ''}]
 
     def _load_record(self, path: Path) -> Dict[str, Any]:
@@ -73,6 +78,8 @@ class Trans:
             'status': status,
             'entries': entries,
         }
+        if self._ownership_change and self._ownership_change['updates']:
+            payload['replaced_tasks'] = sorted(p.stem for p in self._ownership_change['updates'])
         if self.plan_context.get('layout') == 'bangumi':
             payload.update(schema_version=2, metadata_source='bangumi',
                            subject_id=self.plan_context.get('subject_id'),
@@ -86,8 +93,8 @@ class Trans:
         status: str,
     ) -> None:
         payload = self._build_record_payload(entries, status)
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, ensure_ascii=False, indent=4)
+        from .task_schema import atomic_write
+        atomic_write(path, payload)
 
     def _cleanup_previous_targets(self, previous_targets: Set[Path]) -> None:
         for target_path in previous_targets:
@@ -96,8 +103,11 @@ class Trans:
                     target_path.unlink()
             except FileNotFoundError:
                 continue
-            except Exception as e:
-                logger.warning(f'[处理迁移] 清理旧文件失败 {target_path}: {e}')
+            except OSError as e:
+                # Keep the original record until every obsolete output has
+                # been removed. Otherwise a locked mirror loses its owner on
+                # the next record write and permanently blocks retries.
+                raise OSError(f'清理旧文件失败：{target_path}\n{e}') from e
 
         self._remove_empty_season_dirs(previous_targets)
 
@@ -246,7 +256,26 @@ class Trans:
             'mirror': str(mirror_path),
         }
 
-    def trans_file(self):
+    def trans_file(self, *, commit=None):
+        from ..integration_api import preview_only
+        if preview_only():
+            return self._trans_file()
+        issues = self.preflight(self._load_previous_targets(self.record_path))
+        if issues:
+            if self.save_plan:
+                from .plan_resolution import save_failed_plan
+                save_failed_plan(self, issues)
+            return format_report(issues)
+        from .ownership_transfer import replacement, execute
+        try:
+            self._ownership_change = replacement(self)
+            return execute(self, self._ownership_change, self._trans_file, commit)
+        except (OSError, ValueError) as error:
+            return '替换未完成：' + str(error)
+        finally:
+            self._ownership_change = None
+
+    def _trans_file(self):
         path = self.record_path
         previous_record = self._load_record(path)
         previous_targets = extract_record_targets(previous_record)
@@ -263,11 +292,11 @@ class Trans:
             message = format_report(issues)
             logger.error(message)
             return message
-        if self.save_plan:
-            from .plan_resolution import invalidate_plan
-            invalidate_plan(self.uuid)
         old_entries = extract_record_entries(previous_record)
-        record_data = {s: entry for s, entry in old_entries.items() if Path(s) in self.skipped_sources}
+        from .record_ownership import key, targets
+        output_keys = {key(p) for p in (self._ownership_change['destinations'] if self._ownership_change else self.R.values())}
+        record_data = {s: entry for s, entry in old_entries.items() if Path(s) in self.skipped_sources
+                       and not output_keys.intersection(map(key, targets(entry)))}
         reused = set()
         for source, target in self.R.items():
             if self._is_reusable_existing_target(source, target):
@@ -281,7 +310,15 @@ class Trans:
                             entry['mirror'] = str(mirror)
                 record_data[str(source)] = entry
         retained = extract_record_targets({'entries': record_data})
-        self._cleanup_previous_targets(previous_targets - retained)
+        try:
+            self._cleanup_previous_targets(previous_targets - retained)
+        except OSError as exc:
+            message = f'{exc}\n本次已停止，历史记录已保留；请关闭占用文件的程序后重试。'
+            logger.error(message)
+            return message
+        if self.save_plan:
+            from .plan_resolution import invalidate_plan
+            invalidate_plan(self.uuid)
         self._write_record(path, record_data, 'running')
 
         for source_path, target_path in self.R.items():

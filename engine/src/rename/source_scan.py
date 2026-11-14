@@ -16,6 +16,16 @@ def selected_paths():
     return _selection.get()
 
 
+def restrict_manifest(files, sources):
+    """Keep only selected videos and their companions from a download manifest."""
+    from .rename_strategy import companions
+
+    candidates = [Path(file) for file in files]
+    wanted = {Path(source) for source in sources}.intersection(candidates)
+    related = {file for source in wanted for file in companions(source, candidates)}
+    return [str(file) for file in candidates if file in wanted or file in related]
+
+
 def source_entries(root, recursive=False):
     """Enumerate only the downloaded manifest, including its parent directories."""
     selected = selected_paths()

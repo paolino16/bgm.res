@@ -20,7 +20,7 @@ class TaskDeletionTests(unittest.TestCase):
         atomic_write(self.root / 'rename_plans/one.json', {'state': 'pending'})
         atomic_write(self.root / 'recognition_reviews/one.json', {'state': 'active'})
 
-    def test_records_only_retains_media_and_archives_metadata(self):
+    def test_records_only_retains_media_without_persistent_backup(self):
         preview = deletion.preview('one')
         self.assertEqual(preview['trash_count'], 0)
         trash = Mock(); result = deletion.execute('one', preview['token'], trash=trash)
@@ -28,7 +28,56 @@ class TaskDeletionTests(unittest.TestCase):
         self.assertTrue(self.source.exists()); self.assertTrue(self.output.exists())
         for folder in ('task', 'record', 'rename_plans', 'recognition_reviews'):
             self.assertFalse((self.root / folder / 'one.json').exists())
-            self.assertTrue((Path(result['archive']) / folder / 'one.json').exists())
+        self.assertNotIn('archive', result)
+        self.assertFalse((self.root / 'deleted_tasks').exists())
+
+    def test_interrupted_metadata_removal_restores_records_from_memory(self):
+        paths = deletion.metadata('one')
+        before = {file: file.read_bytes() for file in paths if file.exists()}
+        unlink = Path.unlink
+        def fail_on_record(file, *args, **kwargs):
+            if file == self.root / 'record/one.json':
+                raise OSError('record locked')
+            return unlink(file, *args, **kwargs)
+        preview = deletion.preview('one')
+        with patch.object(Path, 'unlink', fail_on_record), self.assertRaisesRegex(ValueError, '记录已保留'):
+            deletion.execute('one', preview['token'])
+        for file, raw in before.items():
+            self.assertEqual(file.read_bytes(), raw)
+        self.assertFalse((self.root / 'deleted_tasks').exists())
+
+    def test_empty_selection_skips_unrelated_history_reads(self):
+        atomic_write(self.root / 'record/one.json', {'entries': {}})
+        (self.root / 'record/two.json').write_text('unrelated corrupt json')
+        (self.root / 'task/two.json').write_text('unrelated corrupt json')
+        for originals in (False, True):
+            preview = deletion.preview('one', True, originals)
+            self.assertEqual(preview['rows'], [])
+            self.assertEqual(preview['trash_count'], 0)
+            deletion.execute('one', preview['token'], True, originals, trash=Mock())
+            atomic_write(self.root / 'task/one.json', {'uuid': 'one'})
+
+    def test_parent_link_checks_are_reused_only_within_each_preview(self):
+        second = self.root / 'second.mkv'; second.write_bytes(b'media')
+        atomic_write(self.root / 'record/one.json', {'entries': {
+            str(self.source): {'target': str(self.output), 'mirror': str(second)}}})
+        with patch.object(deletion, 'is_link_directory', return_value=False) as check:
+            deletion.preview('one', True)
+            parents = [call.args[0] for call in check.call_args_list]
+            self.assertEqual(len(parents), len(set(parents)))
+        with patch.object(deletion, 'is_link_directory', return_value=True):
+            preview = deletion.preview('one', True)
+            self.assertEqual(preview['trash_count'], 0)
+            self.assertTrue(all('父目录' in row['reason'] for row in preview['rows']))
+
+    def test_target_strings_support_legacy_and_modern_record_formats(self):
+        for record in ({'source': 'a.mkv'}, {'entries': {'source': 'a.mkv'}},
+                       {'entries': {'source': {'target': 'a.mkv', 'mirror': 'b.mkv'},
+                                    'other': {'target': 'a.mkv'}}}):
+            with self.subTest(record=record):
+                from src.utils.utils import extract_record_targets
+                self.assertEqual({Path(value) for value in deletion.recorded_targets(record)},
+                                 extract_record_targets(record))
 
     def test_only_own_recorded_outputs_are_recycled(self):
         other = self.root / 'unregistered.mkv'; other.write_bytes(b'keep')
@@ -54,16 +103,16 @@ class TaskDeletionTests(unittest.TestCase):
         deletion.execute('one', preview['token'], False, True, trash=lambda p: p.unlink())
         self.assertFalse(self.source.exists()); self.assertTrue(self.output.exists()); self.assertTrue(neighbor.exists())
 
-    def test_other_tasks_sources_outputs_and_source_directories_are_protected(self):
-        for reference in ('source', 'output', 'directory'):
+    def test_other_tasks_exact_registered_sources_and_outputs_are_protected(self):
+        for reference in ('source', 'output'):
             with self.subTest(reference=reference):
                 atomic_write(self.root / 'record/two.json', {'entries': {
                     str(self.source if reference == 'source' else self.root / 'another.mkv'):
                         {'target': str(self.source if reference == 'output' else self.root / 'other.mkv')}}})
-                atomic_write(self.root / 'task/two.json', {'path': str(self.root if reference == 'directory' else self.root / 'another.mkv')})
+                atomic_write(self.root / 'task/two.json', {'path': str(self.source if reference == 'task_path' else self.root / 'another.mkv')})
                 preview = deletion.preview('one', False, True)
                 row = next(row for row in preview['rows'] if row['kind'] == 'source')
-                self.assertEqual(row['action'], 'keep'); self.assertIn('共用', row['reason'])
+                self.assertEqual(row['action'], 'keep'); self.assertIn('同一文件', row['reason'])
 
     def test_changed_original_options_and_new_task_invalidate_confirmation(self):
         preview = deletion.preview('one', True, False)
@@ -74,7 +123,7 @@ class TaskDeletionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '已变化'):
             deletion.execute('one', preview['token'], False, True, trash=Mock())
         preview = deletion.preview('one', False, True)
-        atomic_write(self.root / 'task/two.json', {'path': str(self.source)})
+        atomic_write(self.root / 'record/two.json', {'entries': {str(self.source): {'target': str(self.root / 'other.mkv')}}})
         with self.assertRaisesRegex(ValueError, '已变化'):
             deletion.execute('one', preview['token'], False, True, trash=Mock())
 
@@ -138,8 +187,7 @@ class TaskDeletionTests(unittest.TestCase):
                 recycle_batch.assert_not_called()
             self.assertTrue(self.source.exists()); self.assertTrue(self.output.exists())
             self.assertTrue((self.root / 'task/one.json').exists())
-            journal = json.loads(next((self.root / 'deleted_tasks').rglob('deletion.json')).read_text(encoding='utf-8'))
-            self.assertEqual(journal['recycled'], [])
+            self.assertFalse((self.root / 'deleted_tasks').exists())
         finally:
             kernel.CloseHandle(handle)
         deletion.check_delete_access([self.source, self.output])
@@ -169,7 +217,7 @@ class TaskDeletionTests(unittest.TestCase):
         atomic_write(self.root / 'record/one.json', record)
         preview = deletion.preview('one', True)
         self.assertEqual(preview['trash_count'], 0)
-        self.assertTrue(any('共用' in row['reason'] for row in preview['rows']))
+        self.assertTrue(any('同一文件' in row['reason'] for row in preview['rows']))
         self.assertTrue(any('源路径' in row['reason'] for row in preview['rows']))
         self.assertTrue(any('目录保留' in row['reason'] for row in preview['rows']))
 
@@ -194,8 +242,8 @@ class TaskDeletionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '记录已保留'):
             deletion.execute('one', preview['token'], True, trash=trash)
         self.assertTrue((self.root / 'task/one.json').exists()); self.assertTrue((self.root / 'record/one.json').exists())
-        journal = json.loads(next((self.root / 'deleted_tasks').rglob('deletion.json')).read_text(encoding='utf-8'))
-        self.assertEqual(journal['state'], 'failed'); self.assertEqual(len(journal['recycled']), 1)
+        self.assertFalse((self.root / 'deleted_tasks').exists())
+        self.assertFalse(self.output.exists()); self.assertTrue(second.exists())
 
     def test_task_path_traversal_and_corrupt_other_records_fail_closed(self):
         with self.assertRaises(ValueError): deletion.preview('../one', True)
@@ -210,14 +258,38 @@ class TaskDeletionTests(unittest.TestCase):
         self.assertEqual(preview['keep_count'], 1)
         self.assertEqual(preview['protected_paths'], [])
 
-    def test_output_inside_another_tasks_recorded_directory_is_protected(self):
+    def test_output_inside_another_tasks_recorded_directory_is_not_shared(self):
         folder = self.root / 'shared'; folder.mkdir()
         target = folder / 'episode.mkv'; target.write_bytes(b'keep')
         atomic_write(self.root / 'record/one.json', {'entries': {str(self.source): {'target': str(target)}}})
         atomic_write(self.root / 'record/two.json', {'entries': {'other': {'target': str(folder)}}})
         preview = deletion.preview('one', True)
-        self.assertEqual(preview['trash_count'], 0)
-        self.assertIn('共用', preview['rows'][0]['reason'])
+        self.assertEqual(preview['trash_count'], 1)
+        self.assertEqual(preview['rows'][0]['action'], 'trash')
+
+    def test_broad_task_source_directory_does_not_claim_individual_files(self):
+        atomic_write(self.root / 'task/two.json', {'path': str(self.root)})
+        for outputs, originals, expected in ((True, False, 1), (False, True, 1), (True, True, 2)):
+            with self.subTest(outputs=outputs, originals=originals):
+                preview = deletion.preview('one', outputs, originals)
+                self.assertEqual(preview['trash_count'], expected)
+                self.assertFalse(any('同一文件' in row['reason'] for row in preview['rows']))
+
+    def test_separate_hardlink_paths_are_not_shared_file_paths(self):
+        alias = self.root / 'other-output.mkv'
+        alias.hardlink_to(self.output)
+        atomic_write(self.root / 'record/two.json', {'entries': {
+            str(self.root / 'other-source.mkv'): {'target': str(alias)}}})
+        preview = deletion.preview('one', True)
+        self.assertEqual(preview['trash_count'], 1)
+        deletion.execute('one', preview['token'], True, trash=lambda path: path.unlink())
+        self.assertTrue(alias.exists())
+        self.assertEqual(alias.read_bytes(), b'output')
+
+    def test_task_source_path_without_active_record_does_not_claim_original(self):
+        atomic_write(self.root / 'task/two.json', {'path': str(self.source)})
+        preview = deletion.preview('one', False, True)
+        self.assertEqual(preview['trash_count'], 1)
 
     def test_default_recycling_batches_files_and_records_completed_paths(self):
         outputs = [self.root / f'episode-{n:03}.mkv' for n in range(70)]
@@ -235,7 +307,7 @@ class TaskDeletionTests(unittest.TestCase):
         self.assertEqual(result['outputs'], 70)
         self.assertTrue(self.source.exists())
 
-    def test_partial_shell_batch_failure_is_journaled_and_keeps_live_metadata(self):
+    def test_partial_shell_batch_failure_reports_count_and_keeps_live_metadata(self):
         second = self.root / 'z.mkv'; second.write_bytes(b'media')
         atomic_write(self.root / 'record/one.json', {'entries': {
             str(self.source): {'target': str(self.output), 'mirror': str(second)}}})
@@ -243,11 +315,9 @@ class TaskDeletionTests(unittest.TestCase):
         def partial(targets):
             targets[0].unlink()
             raise OSError('shell aborted')
-        with patch.object(deletion, 'recycle_batch', side_effect=partial), self.assertRaisesRegex(ValueError, '记录已保留'):
+        with patch.object(deletion, 'recycle_batch', side_effect=partial), self.assertRaisesRegex(ValueError, '记录已保留.*1 个文件'):
             deletion.execute('one', preview['token'], True)
-        journal = json.loads(next((self.root / 'deleted_tasks').rglob('deletion.json')).read_text(encoding='utf-8'))
-        self.assertEqual(len(journal['recycled']), 1)
-        self.assertEqual(journal['state'], 'failed')
+        self.assertFalse((self.root / 'deleted_tasks').exists())
         self.assertTrue((self.root / 'task/one.json').exists())
         self.assertTrue(second.exists())
 

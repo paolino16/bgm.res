@@ -19,7 +19,11 @@ _processing_lock = asyncio.Lock()
 async def run_serialized(callback: Callable, *args, **kwargs):
     # Retries temporarily alter shared AI settings and may touch the same outputs.
     async with _processing_lock:
-        work = asyncio.create_task(run.io_bound(callback, *args, **kwargs))
+        def locked():
+            from .media_operation_lock import media_lock
+            with media_lock():
+                return callback(*args, **kwargs)
+        work = asyncio.create_task(run.io_bound(locked))
         try:
             return await asyncio.shield(work)
         except asyncio.CancelledError:

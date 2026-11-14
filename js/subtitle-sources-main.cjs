@@ -117,9 +117,11 @@ function register({ipcMain,app,sysdata}){
   ipcMain.handle('subtitle-inbox:command',async(event,args)=>{
     if(args.command==='discard'){
       const item=inbox.list().find(item=>item.id===args.id);if(!item)throw Error('下载包不存在');
-      const {dialog,BrowserWindow}=require('electron');
-      const result=await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender),{type:'warning',buttons:['取消','放弃并清理'],defaultId:0,cancelId:0,message:'放弃剩余字幕并清理下载包？',detail:item.name+'\n将删除原包、解压文件和其他附件；已导入字幕保持可用。'});
-      if(result.response!==1)return {cancelled:true};
+      const confirmed=await require('./app-dialog-main.cjs').choose(event.sender,{title:'放弃剩余字幕并清理下载包？',detail:item.name+'\n将删除原包、解压文件和其他附件；已导入字幕保持可用。',buttons:[
+        {label:'取消',value:false,kind:'quiet',cancel:true,autofocus:true},
+        {label:'放弃并清理',value:true,kind:'danger'}
+      ]});
+      if(!confirmed)return {cancelled:true};
     }
     return inbox.command(args);
   });

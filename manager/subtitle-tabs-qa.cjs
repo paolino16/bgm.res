@@ -71,8 +71,8 @@ async function run({win,root,path,js,pause,click,check,shot,calls,download,setMi
   await check('work download previews without writes',`state.view==='detail'&&state.id==='WorkSaveNo1'&&Boolean(document.querySelector('[data-subtitle-execute]'))`);
   const preview=calls.filter(c=>c.channel==='organizer:action'&&['subtitle-preview','subtitle-manage'].includes(c.body.action));assert.equal(preview.length,1);assert.equal(preview[0].body.action,'subtitle-preview');assert.deepEqual(preview[0].body.body.files,download.files);await shot('rename-preview');
   await click('确认并导入字幕');await pause();assert.equal(calls.filter(c=>c.channel==='organizer:action'&&c.body.action==='subtitle-manage').length,1);
-  await click('找字幕');await pause();await js(`activate('settings')`);await pause();await click('返回字幕搜索');await pause();
-  await check('settings return retains target and detail',`state.view==='subtitle-search'&&document.querySelector('.subtitle-search-context').textContent.includes('淡岛百景')&&Boolean(qaSubtitle().querySelector('[aria-label="识别并预览"]'))`);
+  await click('找字幕');await pause();await js(`activate('settings')`);await pause();
+  await check('settings omits the redundant subtitle-search return shortcut',`![...document.querySelectorAll('#subtitle-api-settings button')].some(button=>button.textContent.includes('返回字幕搜索'))`);
   await js(`document.querySelector('[data-nav="subtitle-search"]').click()`);await pause();
   await check('standalone starts without target',`!document.querySelector('.subtitle-search-context')&&document.querySelector('.subtitle-online-query input').value===''`);
   await js(`document.querySelectorAll('.subtitle-online-filters input')[1].click()`);const singleStart=calls.length;await submit('独立字幕验证');await pause();assert.deepEqual(calls.slice(singleStart).filter(c=>c.channel==='subtitle-sources:search').map(c=>c.body.source),['acgrip']);await js(`qaSubtitle().querySelector('.subtitle-online-title').click()`);await pause();await clickInside('下载');await pause();
@@ -81,7 +81,7 @@ async function run({win,root,path,js,pause,click,check,shot,calls,download,setMi
   await check('API configuration stays in preferences',`state.view==='settings'&&Boolean(document.querySelector('#subtitle-api-settings input'))&&!document.querySelector('.subtitle-source-tabs')`);
   await js(`document.querySelector('[aria-label="射手网 API Token"]').value='A'.repeat(32);document.querySelector('.subtitle-online-token').requestSubmit()`);await pause();
   await check('credential field clears after save',`document.querySelector('[aria-label="射手网 API Token"]').value===''`);
-  setMissingToken(false);setLimited(true);await click('返回字幕搜索');await pause();await submit('独立字幕验证');await pause();
+  setMissingToken(false);setLimited(true);await js(`document.querySelector('[data-nav="subtitle-search"]').click()`);await pause();await submit('独立字幕验证');await pause();
   await check('assrt limit stays in assrt tab',`qaSubtitle().textContent.includes('额度暂时用尽')&&!qaSubtitle().querySelector('.subtitle-online-result')`);await clickInside('取消等待');await pause();await shot('rate-limit');
   await source('acgrip');await pause();
   await check('forum search succeeds alongside other provider cooldown',`qaSubtitle().querySelectorAll('.subtitle-online-result').length===10`);

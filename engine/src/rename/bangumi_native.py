@@ -140,7 +140,36 @@ def collection_episodes(subject, row):
 
 
 def collection_target(work_path, name, episodes, group, suffix):
-    title = sanitize_path_component(name)
+    title = sanitize_path_component(name) + ' ' + collection_range(episodes)
     if group:
         title += f' [{sanitize_path_component(group)}]'
     return Path(work_path) / '合集' / (title + suffix)
+
+
+def collection_range(episodes):
+    prefixes = {0: 'EP', 1: 'SP', 2: 'OP', 3: 'ED', 4: 'PV', 5: 'MAD', 6: 'OTHER'}
+    groups = {}
+    for episode in episodes:
+        label = number(episode.get('sort'))
+        kind = int(episode['type'])
+        if label is None or kind not in prefixes:
+            raise ValueError('合集章节编号无效')
+        groups.setdefault(kind, set()).add(Decimal(label))
+    def padded(value):
+        whole, dot, fraction = format(value.normalize(), 'f').partition('.')
+        return whole.zfill(2) + (dot + fraction if dot else '')
+    ranges = []
+    for kind, values in sorted(groups.items()):
+        values = sorted(values)
+        index = 0
+        while index < len(values):
+            first = last = values[index]
+            while (index + 1 < len(values) and last == int(last)
+                   and values[index + 1] == int(values[index + 1]) and values[index + 1] == last + 1):
+                index += 1
+                last = values[index]
+            ranges.append(prefixes[kind] + padded(first) + ('-' + padded(last) if last != first else ''))
+            index += 1
+    if not ranges:
+        raise ValueError('合集缺少章节编号')
+    return '+'.join(ranges)

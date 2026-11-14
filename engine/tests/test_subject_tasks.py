@@ -16,6 +16,7 @@ class SubjectTaskSplitTests(unittest.TestCase):
             source = root / 'source'
             source.mkdir()
             first_source, movie_source = source / 'Show 01.mkv', source / 'Movie.mkv'
+            movie_subtitle = source / 'Movie.chs.ass'
             first_source.write_bytes(b'first')
             movie_source.write_bytes(b'movie')
             first_root, movie_root = root / 'tv/Show (2025)', root / 'movies/Movie (2026)'
@@ -28,6 +29,7 @@ class SubjectTaskSplitTests(unittest.TestCase):
                 'uuid': 'parent', 'path': str(source), 'name': 'Show', 'bgm_id': '1',
                 'subject_id': '1', 'subject_ids': ['1', '2'], 'layout': 'bangumi',
                 'metadata_source': 'bangumi', 'output_dir': str(first_root), 'is_anime': True,
+                'source_files': list(map(str, (first_source, movie_source, movie_subtitle))),
                 'episode_bindings': [
                     {'source': str(first_source), 'subject_id': '1', 'episode_id': 11,
                      'episode': 1, 'episode_type': 0, 'category': 'episode'},
@@ -58,6 +60,8 @@ class SubjectTaskSplitTests(unittest.TestCase):
             self.assertTrue(child['is_movie'])
             self.assertEqual(child['output_dir'], str(movie_root))
             self.assertEqual(child['path'], str(movie_source))
+            self.assertEqual(primary['source_files'], [str(first_source)])
+            self.assertEqual(child['source_files'], [str(movie_source), str(movie_subtitle)])
             self.assertEqual(set(json.loads(record_path.read_bytes())['entries']), {str(first_source)})
             self.assertEqual(set(json.loads((records / f'{child_id}.json').read_bytes())['entries']),
                              {str(movie_source)})

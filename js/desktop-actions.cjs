@@ -21,6 +21,7 @@ function subtitleGroup(work,file){
   return String(recorded||path.basename(file,path.extname(file)).match(/\[([^\]]+)\]$/)?.[1]||'').trim();
 }
 function preferredVersion(work,files){
+  if(work.MediaCatalog)return require('./media-catalog.cjs').pickVideo(work.MediaCatalog,files.map(f=>f.path));
   const group=String(work.DefaultSubtitleGroup||'').trim().toLowerCase();
   if(!group)return null;
   return files.find(file=>{
@@ -30,7 +31,7 @@ function preferredVersion(work,files){
     return (!status||status==='available')&&subtitleGroup(work,file.path).toLowerCase()===group;
   })?.path||null;
 }
-function episodePath(work,slot){return preferredVersion(work,slot.Versions||[])||slot.AbsolutePath||slot.Versions?.[0]?.path||(slot.URL?path.resolve(work.URL,slot.URL):null);}
+function episodePath(work,slot){if(work.MediaCatalog)return preferredVersion(work,slot.Versions||[{path:slot.AbsolutePath||(slot.URL&&path.resolve(work.URL,slot.URL))}]);return preferredVersion(work,slot.Versions||[])||slot.AbsolutePath||slot.Versions?.[0]?.path||(slot.URL?path.resolve(work.URL,slot.URL):null);}
 function defaultChapter(work){
   const known=new Map((work.RenameBinding?.files||[]).map(file=>[path.resolve(file.path).toLowerCase(),file.availability]));
   const chapters=Object.entries(work.EPDetails||{}).filter(([,slot])=>!slot.Collection&&(slot.EpisodeType==null||Number(slot.EpisodeType)===0))

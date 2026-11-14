@@ -62,13 +62,42 @@ class DeepSeekReviewTests(unittest.TestCase):
         self.assertNotIn('test-key-never-log', audit)
         self.assertEqual(json.loads(audit)['state'], 'completed')
 
-    def test_low_confidence_revokes_automatic_mapping_for_review(self):
+    def test_low_confidence_episode_mapping_is_applied_as_reference_quality_metadata(self):
         self.plan['rows'][0].update(episode_id=101, category='episode')
         plans._write(plans._path('one'), self.plan)
         self.client.chat.completions.create.return_value = self.response([self.item(confidence='Low')])
         result = self.run_review(scope='all')
+        self.assertEqual(result['draft_rows'][0]['episode_id'], 101)
+        self.assertEqual(result['draft_rows'][0]['category'], 'episode')
+        self.assertEqual(result['draft_rows'][0]['ai']['confidence'], 'Low')
+
+    def test_low_confidence_extra_mapping_is_applied(self):
+        self.client.chat.completions.create.return_value = self.response([
+            self.item(category='extra', episode_id=None, confidence='Low', reason='发布组特别影像')])
+        result = self.run_review()
         self.assertIsNone(result['draft_rows'][0]['episode_id'])
-        self.assertEqual(result['draft_rows'][0]['category'], 'unresolved')
+        self.assertEqual(result['draft_rows'][0]['category'], 'extra')
+        self.assertEqual(result['draft_rows'][0]['ai']['confidence'], 'Low')
+
+    def test_problem_scope_revisits_mapped_rows_with_validation_issues(self):
+        source = self.plan['rows'][0]['source']
+        self.plan['rows'][0].update(episode_id=101, category='episode')
+        plans._write(plans._path('one'), self.plan)
+        checked = {'issues': [{'reason': '目标冲突', 'sources': [source], 'target': ''}], 'preview': []}
+        self.client.chat.completions.create.return_value = self.response()
+        with patch.object(plans, 'check_saved_plan', return_value=checked) as check:
+            result = self.run_review(scope='problems')
+        self.assertEqual(result['draft_rows'][0]['episode_id'], 101)
+        check.assert_called_once_with('one', 'r1', self.plan['rows'], collect_errors=True, persist=False)
+
+    def test_problem_scope_matches_companion_issues_and_ignores_clean_rows(self):
+        video = str(self.root / 'source' / 'Show 01.mkv')
+        other = str(self.root / 'source' / 'Show 02.mkv')
+        rows = [{'source': video}, {'source': other}]
+        review = {'issues': [{'reason': '字幕冲突', 'sources': [str(self.root / 'source' / 'Show 01.chs.ass')]}], 'preview': []}
+        self.assertEqual(ai.problem_row_indices(rows, review), {0})
+        self.assertEqual(ai.eligible_rows({'rows': rows}, rows, 'problems', {0}), [0])
+        self.assertEqual(ai.eligible_rows({'rows': rows}, rows, 'problems', set()), [])
 
     def test_explicit_edits_and_skips_are_protected(self):
         for changes in ({'episode_id': 102}, {'manual_mapping': True}, {'skip': True}, {'filename': 'My Movie'}):
@@ -113,6 +142,57 @@ class DeepSeekReviewTests(unittest.TestCase):
         self.assertIn('elapsed_seconds', audit['attempts'][0])
         self.client.close.assert_called_once()
 
+    def test_cancelled_request_keeps_plan_and_marks_audit(self):
+        import threading
+        control = {'event': threading.Event()}
+
+        def cancel_during_request(**_kwargs):
+            control['event'].set()
+            raise RuntimeError('transport closed')
+
+        self.client.chat.completions.create.side_effect = cancel_during_request
+        with self.assertRaisesRegex(ai.AIReviewCancelled, '原方案保留'):
+            ai.review_plan('one', 'r1', copy.deepcopy(self.plan['rows']),
+                           client_factory=self.client_factory, cancel_control=control)
+        self.assertEqual(plans.load_plan('one'), self.plan)
+        audit = json.loads(next((self.root / 'ai_analysis').rglob('*.json')).read_text())
+        self.assertEqual(audit['state'], 'cancelled')
+        self.assertEqual(audit['attempts'][0]['state'], 'cancelled')
+
+    def test_sdk_reports_connection_and_response_timeouts_separately(self):
+        import httpx
+        from openai import OpenAI
+
+        cases = (
+            (httpx.ConnectTimeout, '连接超时', 'connect_timeout'),
+            (httpx.ReadTimeout, '响应超时', 'response_timeout'),
+        )
+        for exception, message, code in cases:
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                def fail(request):
+                    raise exception('transport details', request=request)
+
+                handler = Mock(side_effect=fail)
+                with OpenAI(api_key='test', base_url=ai.BIGMODEL_BASE_URL, max_retries=0,
+                            http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+                    with patch.object(ai, 'DATA_PATH', Path(directory)), self.assertRaisesRegex(ValueError, message):
+                        ai.review_plan('one', 'r1', copy.deepcopy(self.plan['rows']),
+                                       model='glm-4-flash-250414', client_factory=lambda key: client)
+                handler.assert_called_once()
+                self.assertEqual(plans.load_plan('one'), self.plan)
+                audit = json.loads(next(Path(directory).rglob('*.json')).read_text())
+                self.assertEqual(audit['attempts'][0]['error'], code)
+                self.assertNotIn('input_tokens', audit['attempts'][0])
+
+    def test_only_bigmodel_gets_a_longer_connect_timeout(self):
+        for endpoint, seconds in ((ai.BIGMODEL_BASE_URL, 15), (ai.BASE_URL, 5)):
+            with self.subTest(endpoint=endpoint), ai._client('test', endpoint) as client:
+                self.assertEqual(client.timeout.connect, seconds)
+                self.assertEqual(client.timeout.read, 120)
+                self.assertEqual(client.timeout.write, 15)
+                self.assertEqual(client.timeout.pool, 5)
+                self.assertEqual(client.max_retries, 0)
+
     def test_authentication_error_does_not_retry_or_expose_key(self):
         error = Exception('test-key-never-log'); error.status_code = 401
         self.client.chat.completions.create.side_effect = error
@@ -130,6 +210,61 @@ class DeepSeekReviewTests(unittest.TestCase):
         self.plan['revision'] = 'new'; plans._write(plans._path('one'), self.plan)
         with self.assertRaises(ValueError):
             self.run_review()
+
+    def test_large_pack_sends_targets_and_bounded_numbering_examples(self):
+        self.plan['rows'] = [{**self.plan['rows'][0],
+                              'source': str(self.root / 'source' / (f'Show {i:03} ' + '長文件名' * 70 + '.mkv')),
+                              'episode_id': None if i < 14 else 101,
+                              'category': 'unresolved' if i < 14 else 'episode'} for i in range(108)]
+        plans._write(plans._path('one'), self.plan)
+        self.client.chat.completions.create.return_value = self.response([self.item(i) for i in range(14)])
+        result = self.run_review()
+        self.assertEqual(result['ai_review']['files'], 14)
+        self.client.chat.completions.create.assert_called_once()
+        prompt = self.client.chat.completions.create.call_args.kwargs['messages']
+        payload = json.loads(prompt[1]['content'])
+        self.assertEqual(payload['targets'], list(range(14)))
+        self.assertLessEqual(len(payload['files']), 26)
+        self.assertEqual(len(payload['subjects']['123']['episodes']), 2)
+        self.assertLessEqual(len(json.dumps(prompt, ensure_ascii=False).encode('utf-8')), ai.MAX_INPUT_BYTES)
+        self.assertEqual(result['draft_rows'][14:], self.plan['rows'][14:])
+
+    def test_oversized_reference_names_do_not_block_small_target(self):
+        rows = [copy.deepcopy(self.plan['rows'][0]),
+                {**self.plan['rows'][0], 'source': str(self.root / 'source' / ('x' * 31000)), 'episode_id': 101}]
+        messages = ai.make_messages(self.plan, rows, [0])
+        payload = json.loads(messages[1]['content'])
+        self.assertEqual([row['file'] for row in payload['files']], [0])
+        self.assertEqual(payload['files'][0]['name'], 'Show 01.mkv')
+
+    def test_byte_limit_automatically_splits_a_count_sized_batch(self):
+        self.plan['rows'] = [{**self.plan['rows'][0],
+                              'source': str(self.root / 'source' / (f'Show {i:03} ' + 'x' * 700 + '.mkv'))}
+                             for i in range(50)]
+        plans._write(plans._path('one'), self.plan)
+        requests = []
+        def respond(**kwargs):
+            messages = kwargs['messages']
+            self.assertLessEqual(len(json.dumps(messages, ensure_ascii=False).encode('utf-8')), ai.MAX_INPUT_BYTES)
+            targets = json.loads(messages[1]['content'])['targets']
+            requests.extend(targets)
+            return self.response([self.item(i) for i in targets])
+        self.client.chat.completions.create.side_effect = respond
+        result = self.run_review()
+        self.assertEqual(self.client.chat.completions.create.call_count, 2)
+        self.assertEqual(requests, list(range(50)))
+        self.assertEqual(result['ai_review']['files'], 50)
+        self.assertLessEqual(result['ai_review']['reserved_cny'], ai.RUN_BUDGET_CNY)
+
+    def test_all_byte_sized_batches_are_checked_before_client_creation(self):
+        self.plan['rows'] = [{**self.plan['rows'][0],
+                              'source': str(self.root / 'source' / (f'Show {i:03} ' + 'x' * 700 + '.mkv'))}
+                             for i in range(100)]
+        plans._write(plans._path('one'), self.plan)
+        with self.assertRaisesRegex(ValueError, '自动分批.*尚未调用 API'):
+            self.run_review()
+        self.client_factory.assert_not_called()
+        self.assertEqual(plans.load_plan('one'), self.plan)
 
     def test_truncated_response_retries_then_succeeds(self):
         self.client.chat.completions.create.side_effect = [self.response(finish='length'), self.response()]

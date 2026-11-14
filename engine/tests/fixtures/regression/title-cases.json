@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "awajima-double-brackets",
+      "folder": "[AI-Raws][A Hundred Scenes of Awajima]",
+      "expected_query": [
+        "A Hundred Scenes of Awajima",
+        0
+      ],
+      "expected_group": "AI-Raws"
+    },
+    {
+      "id": "awajima-spaced-brackets",
+      "folder": "[AI-Raws] [A Hundred Scenes of Awajima]",
+      "expected_query": [
+        "A Hundred Scenes of Awajima",
+        0
+      ],
+      "expected_group": "AI-Raws"
+    },
+    {
+      "id": "bakemonogatari-release-descriptors",
+      "folder": "Bakemonogatari 2009 [BD 1080p FLAC] - mawen1250",
+      "expected_query": [
+        "Bakemonogatari",
+        2009
+      ]
+    },
+    {
+      "id": "millennium-actress-year",
+      "folder": "Millennium Actress [2001] 2160p Hybrid BDRip x265",
+      "expected_query": [
+        "Millennium Actress",
+        2001
+      ]
+    }
+  ]
+}

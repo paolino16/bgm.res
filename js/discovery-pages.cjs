@@ -1,12 +1,22 @@
 'use strict';
-const {PAGE_SIZE}=require('./discovery.cjs');
+const {PAGE_SIZE,SCAN_SIZE}=require('./discovery.cjs');
 
 // Share requests between a foreground page change and its background prefetch.
 function pageSource(fetchPage){
-  const pages=new Map();
-  return offset=>{
+  const pages=new Map(),loaded=new Map();
+  return (offset,reuseRange=false)=>{
+    if(reuseRange&&!pages.has(offset)){
+      for(let start=offset-1;start>=Math.max(0,offset-SCAN_SIZE+1);start--){
+        const batch=loaded.get(start),skip=offset-start;
+        // Missing subject records make positional slicing ambiguous.
+        if(batch&&batch.count===batch.rows.length&&skip<batch.count)
+          return Promise.resolve({...batch,count:batch.count-skip,rows:batch.rows.slice(skip)});
+      }
+    }
     if(!pages.has(offset)){
-      const pending=Promise.resolve().then(()=>fetchPage(offset)).catch(error=>{
+      const pending=Promise.resolve().then(()=>fetchPage(offset)).then(batch=>{
+        loaded.set(offset,batch);return batch;
+      }).catch(error=>{
         pages.delete(offset);throw error;
       });
       pages.set(offset,pending);
@@ -24,7 +34,7 @@ function resultPages(read,eligible,{scanAhead=0}={}){
       let cursor=start,total;
       const rows=[];
       do{
-        const batch=await read(cursor);
+        const batch=await read(cursor,true);
         if(!active())return null;
         total=batch.total;rows.push(...batch.rows);
         if(!batch.count){total=Math.min(total,cursor);break;}

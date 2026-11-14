@@ -37,8 +37,8 @@ def task_path(task_id):
 
 
 TASK_SUMMARY_FIELDS = frozenset({
-    'uuid', 'name', 'path', 'bgm_id', 'subject_id', 'subject_ids', 'layout',
-    'review_state', 'error', 'subtitle_group', 'tmdb_id', 'year', 'season_id',
+    'uuid', 'name', 'path', 'download_title', 'bgm_id', 'subject_id', 'subject_ids', 'layout',
+    'review_state', 'error', 'subtitle_group', 'tmdb_id', 'year', 'season_id', 'source', 'tracking_status',
     'is_anime', 'is_movie', 'use_ai', 'skip_search', 'bangumi_candidates',
     'selected_subjects', 'recall_warnings', 'schema_version',
 })
@@ -49,10 +49,13 @@ def read_task(task_id, summary=False):
     from .rename.title_evidence import clean_evidence
     raw = json.loads(task_path(task_id).read_text(encoding='utf-8'))
     if summary:
+        source_files = raw.get('source_files')
         raw = {key: value for key, value in raw.items() if key in TASK_SUMMARY_FIELDS}
     task = normalize_task(raw)
     if summary:
         task = {key: value for key, value in task.items() if key in TASK_SUMMARY_FIELDS}
+        if isinstance(source_files, list) and source_files:
+            task['source_file_count'] = len(source_files)
     candidates = []
     for candidate in task.get('bangumi_candidates') or []:
         if isinstance(candidate, dict) and candidate.get('recall_evidence'):
@@ -73,6 +76,7 @@ def recognize(body):
     task_id = body.get('id')
     task = read_task(task_id) if task_id else {}
     files = task.get('source_files')
+    download_title = task.get('download_title')
     torrent = body.get('torrent')
     if torrent:
         import os
@@ -81,7 +85,13 @@ def recognize(body):
         from .rename.utils import VIDEO_SUFFIX
         if not re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', torrent):
             raise ValueError('种子哈希无效')
-        task_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'urn:btih:' + torrent))
+        download_scope = body.get('download_scope')
+        if download_scope and not re.fullmatch(r'[a-f0-9]{64}', download_scope):
+            raise ValueError('下载文件清单标识无效')
+        identity = 'urn:btih:' + torrent
+        if download_scope:
+            identity += ':download:' + download_scope
+        task_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
         if task_path(task_id).exists():
             task = read_task(task_id)
             plan = load_plan(task_id)
@@ -97,7 +107,19 @@ def recognize(body):
         path = videos[0] if len(videos) == 1 else Path(os.path.commonpath(videos))
         task['path'] = str(path)
         if path == root:
-            task['name'] = task.get('name') or body.get('title')
+            download_title = body.get('title') or task.get('download_title')
+
+    # Older failed downloads stored the raw torrent label in the manual name field.
+    name = task.get('name')
+    if name and task.get('error') and files and not (task.get('skip_search') or task.get('bgm_id') or task.get('tmdb_id')):
+        if not download_title:
+            from .rename.release_group import strip_release_groups
+            if strip_release_groups(name) != name and any(
+                Path(file).stem.startswith((name + '[', name + ' ')) for file in files
+            ):
+                download_title = name
+        if name == download_title:
+            task.pop('name')
 
     allowed = {'name', 'year', 'season_id', 'subtitle_group', 'bgm_id', 'tmdb_id',
                'is_anime', 'is_movie', 'use_ai', 'skip_search', 'subject_ids'}
@@ -113,6 +135,13 @@ def recognize(body):
         raise ValueError('源路径不存在')
     if not task_id and not str(body.get('path') or '').strip():
         raise ValueError('请选择源路径')
+    from .rename.source_scan import restrict_manifest, scan_scope
+    if files is not None:
+        if path.is_file():
+            files = restrict_manifest(files, [path])
+        elif (task.get('migration') or {}).get('split_from') and task.get('episode_bindings'):
+            files = restrict_manifest(files, (binding['source'] for binding in task['episode_bindings']
+                                              if binding.get('category') != 'skipped'))
     from .rename import review_rollback
     if body.get('id'):
         review_rollback.begin(task_id)
@@ -120,12 +149,12 @@ def recognize(body):
     if task.get('use_ai') is False or len(selected) > 1:
         cm.set_config('ai_enabled', False)
     try:
-        from .rename.source_scan import scan_scope
         from .rename.metadata_http import recognition_budget
         from .rename.recognition_progress import progress_scope
         with reviewing(), scan_scope(files), recognition_budget(), progress_scope(body.get('_progress')):
             worker = Rename()
             worker.selected_subject_ids = selected
+            worker.download_title = download_title
             result = worker.process(path, task.get('is_anime', True), task.get('is_movie'), task_id,
                 task.get('name'), task.get('season_id'), task.get('subtitle_group'), task.get('year'),
                 task.get('tmdb_id'), task.get('bgm_id'), bool(task.get('skip_search')))
@@ -180,22 +209,31 @@ def perform(action, body):
         return execute(body['id'], body['token'], body.get('delete_outputs') is True, body.get('delete_sources') is True)
     if action == 'deepseek-plan':
         from .ai.bangumi_deepseek import review_plan
-        return review_plan(body['id'], body['revision'], body['rows'], body.get('scope', 'unresolved'), progress=body.get('_progress'), model=body.get('model'))
+        return review_plan(body['id'], body['revision'], body['rows'], body.get('scope', 'unresolved'),
+                           progress=body.get('_progress'), model=body.get('model'),
+                           cancel_control=body.get('_cancel_control'))
     if action == 'deepseek-history':
         files = sorted((DATA_PATH / 'ai_analysis' / 'native-deepseek').glob('*/*.json'),
                        key=lambda file: file.stat().st_mtime, reverse=True)[:20]
         return [json.loads(file.read_text(encoding='utf-8')) for file in files]
     if action == 'check':
-        checked = plans.check_saved_plan(body['id'], body['revision'], body['rows'], collect_errors=True, subtitle_group=body.get('subtitle_group'))
+        checked = plans.check_saved_plan(body['id'], body['revision'], body['rows'], collect_errors=True,
+                                         subtitle_group=body.get('subtitle_group'), persist=body.get('save_draft') is True or not body.get('preview_only', False))
         return {key: checked[key] for key in ('issues', 'token', 'preview', 'row_errors')}
     if action == 'execute':
         from .rename.review_rollback import finish, seal
         try:
-            result = plans.execute_saved_plan(body['id'], body['revision'], body['rows'], body['token'])
+            changed_tasks = [body['id']]
+            result = plans.execute_saved_plan(body['id'], body['revision'], body['rows'], body['token'],
+                                              changed_tasks=changed_tasks)
             if result:
                 raise ValueError(result)
             finish(body['id'])
-            return {'message': '整理完成，媒体库已更新'}
+            record_file = DATA_PATH / 'record' / (body['id'] + '.json')
+            record = json.loads(record_file.read_text(encoding='utf-8')) if record_file.exists() else {}
+            replaced_tasks = record.get('replaced_tasks', [])
+            return {'message': '整理完成，媒体库已更新', 'replaced_tasks': replaced_tasks,
+                    'changed_tasks': list(dict.fromkeys([*changed_tasks, *replaced_tasks]))}
         finally:
             seal(body['id'])
     if action == 'add-subject':
@@ -205,6 +243,9 @@ def perform(action, body):
         from .rename.layout_migration import prepare_layout_migration
         prepare_layout_migration(body['id'])
         return plans.desktop_review_plan(body['id'])
+    if action in ('subtitle-reuse-preview', 'subtitle-reuse-execute'):
+        from .rename import subtitle_reuse
+        return subtitle_reuse.preview(body) if action.endswith('preview') else subtitle_reuse.execute(body)
     if action == 'subtitle-versions':
         from .rename.subtitle_manage import inventory, pending_cleanup
         return {**inventory(body['ids'], body.get('videos')), 'pending': bool(pending_cleanup())}
@@ -276,20 +317,33 @@ def perform(action, body):
 
 
 def register(app, lifecycle=None):
+    import threading
+    from .ai.bangumi_deepseek import AIReviewCancelled
     token = secrets.token_urlsafe(32)
     atomic_write(DATA_PATH / 'desktop-api.json', {'token': token})
-    jobs = {}
+    jobs, controls = {}, {}
 
     def authorize(request):
         if not secrets.compare_digest(request.headers.get('x-bgm-token', ''), token):
             raise HTTPException(403, '无效的桌面访问令牌')
 
     @app.get('/integration/v1/tasks')
-    async def tasks(request: Request, summary: bool = False):
+    async def tasks(request: Request, summary: bool = False, task_ids: str = ''):
         authorize(request)
+        try:
+            selected = [task_path(task_id) for task_id in dict.fromkeys(task_ids.split(','))] if task_ids else None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
         def snapshot():
             result, errors = [], []
-            for file in sorted(TASK_PATH.glob('*.json'), key=lambda p: p.stat().st_mtime_ns, reverse=True):
+            files = []
+            for file in TASK_PATH.glob('*.json') if selected is None else selected:
+                try:
+                    files.append((file.stat().st_mtime_ns, file))
+                except FileNotFoundError:
+                    continue
+            for _, file in sorted(files, key=lambda item: item[0], reverse=True):
                 try:
                     task = read_task(file.stem, summary=summary)
                     plan_file = DATA_PATH / 'rename_plans' / file.name
@@ -304,9 +358,11 @@ def register(app, lifecycle=None):
                     task['rollback_blocked'] = blocked(file.stem)
                     task['plan_state'] = state
                     result.append(task)
+                except FileNotFoundError:
+                    continue
                 except (OSError, ValueError) as exc:
                     errors.append({'file': file.name, 'error': str(exc)})
-            return {'tasks': result, 'errors': errors}
+            return {'tasks': result, 'errors': errors, 'partial': selected is not None}
         snapshot_jobs = [{key: job.get(key) for key in ('id', 'action', 'task_id', 'state', 'error', 'progress')} for job in jobs.values()]
         result = await asyncio.to_thread(snapshot)
         result['jobs'] = snapshot_jobs
@@ -318,6 +374,30 @@ def register(app, lifecycle=None):
         if job_id not in jobs:
             raise HTTPException(404, '任务状态已失效，请刷新记录')
         return jobs[job_id]
+
+    @app.post('/integration/v1/jobs/{job_id}/cancel')
+    async def cancel_job(request: Request, job_id: str):
+        authorize(request)
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, '任务状态已失效，请刷新记录')
+        if job['action'] != 'deepseek-plan':
+            raise HTTPException(400, '当前任务不支持手动取消')
+        if job['state'] in {'completed', 'failed', 'cancelled'}:
+            return job
+        control = controls.get(job_id)
+        job.update(state='cancelling', progress='正在取消 AI 检测')
+        if control:
+            control['event'].set()
+            abort = control.get('abort')
+            if abort:
+                try:
+                    await asyncio.to_thread(abort)
+                except Exception:
+                    # The request may already be unwinding; the cancellation
+                    # flag still prevents any late result from being applied.
+                    pass
+        return job
 
     @app.post('/integration/v1/action/{action}')
     async def action(request: Request, action: str):
@@ -331,22 +411,32 @@ def register(app, lifecycle=None):
             raise HTTPException(429, '队列已满，请等待现有任务完成')
         identifier = uuid.uuid4().hex
         job = {'id': identifier, 'action': action, 'task_id': body.get('id'), 'state': 'queued'}
+        control = {'event': threading.Event()}
         jobs[identifier] = job
+        controls[identifier] = control
 
         async def work():
             from .rename.runner import run_serialized
             try:
                 def execute():
+                    if control['event'].is_set():
+                        raise AIReviewCancelled('AI 检测已取消，原方案保留')
                     job['state'] = 'running'
                     def update_progress(stage, timings):
                         job.update(progress=stage, timings=timings)
-                    return perform(action, {**body, '_progress': update_progress})
+                    return perform(action, {**body, '_progress': update_progress,
+                                            '_cancel_control': control})
                 job['result'] = await run_serialized(execute)
+                if control['event'].is_set():
+                    raise AIReviewCancelled('AI 检测已取消，原方案保留')
                 job['state'] = 'completed'
+            except AIReviewCancelled as exc:
+                job.update(state='cancelled', error=str(exc))
             except Exception as exc:
                 job.update(state='failed', error=str(exc))
             finally:
-                finished = [key for key, value in jobs.items() if value['state'] in {'completed', 'failed'}]
+                controls.pop(identifier, None)
+                finished = [key for key, value in jobs.items() if value['state'] in {'completed', 'failed', 'cancelled'}]
                 for key in finished[:-200]:
                     jobs.pop(key, None)
         # Keep a reference independent of browser/client lifetime.

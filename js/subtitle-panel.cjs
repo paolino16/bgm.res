@@ -16,15 +16,16 @@ function create({ipc,node,button,notice,refresh}){
   async function action(name,body){const response=await ipc.invoke('organizer:action',{action:name,body});if(response.cancelled)return response;const {job_id}=response;let polls=0;for(;;){const job=await ipc.invoke('organizer:job',job_id);if(job.state==='failed')throw Error(job.error);if(job.state==='completed')return job.result;await new Promise(resolve=>setTimeout(resolve,Math.min(500,100*2**polls++)));}}
   function mount(work,host){
     let state=states.get(work.id);if(!state){state={folder:'',files:[],offset:0,plan:null,report:null,busy:false,filePage:0,subPage:0,query:'',filter:'all',expanded:new Set(),importExpanded:new Set(),loading:false};states.set(work.id,state);}
+    const sourceKey=JSON.stringify([work.RenameBinding?.files,work.SubtitleSummary,...['EPDetails','SPDetails'].map(kind=>Object.entries(work[kind]||{}).map(([id,slot])=>[id,slot.EpisodeID,slot.EpisodeIDs,slot.AbsolutePath,slot.URL,slot.Versions]))]);
     const selected=pendingFiles.get(work.id);
     if(selected){state.files=[...selected];state.folder='';state.offset=0;state.plan=null;state.subPage=0;pendingFiles.delete(work.id);}
     state.jumpDrafts??={files:{},preview:{}};
     const safe=fn=>async()=>{try{await fn();}catch(error){notice(error.message);}};
     const {preserveInteraction}=require('./ui-regions.cjs');
-    let mounted=false,summaryText,scanControl,statusHost,importPreview,syncImport,drawFiles,lastReport,lastFileLock,versionHost,importCard,inbox;
+    let mounted=false,summaryText,scanControl,statusHost,importPreview,syncImport,drawFiles,lastReport,lastFileLock,versionHost,importCard,inbox,reuse;
     async function loadVersions(){
       state.context=await ipc.invoke('subtitles:context',work.id);
-      if(state.context.tasks.length)state.inventory=await action('subtitle-versions',{ids:state.context.tasks.map(task=>task.id),videos:state.context.tasks.flatMap(task=>task.files)});
+      if(state.context.tasks.length){state.inventory=await action('subtitle-versions',{ids:state.context.tasks.map(task=>task.id),videos:state.context.tasks.flatMap(task=>task.files)});state.inventory={...state.inventory,groups:(state.inventory.groups||[]).filter(group=>require('./subtitle-language.cjs').keepSubtitle({language:group.suffix}))};}
     }
     async function reload(){state.report=await ipc.invoke('subtitles:details',work.id);await loadVersions();await inbox?.refresh();await refresh();state.render();}
     function render(){if(!host.isConnected)return;
@@ -32,11 +33,13 @@ function create({ipc,node,button,notice,refresh}){
         const overview=el('section','subtitle-overview'),info=el('div','subtitle-overview-copy');
         summaryText=el('p','subtitle-summary');info.append(el('h3','','字幕'),summaryText);
         scanControl=button('检测本剧字幕',safe(async()=>{state.scanning=true;state.error='';state.render();try{state.report=await ipc.invoke('subtitles:scan',{id:work.id});await loadVersions();await refresh();}catch(error){state.error=error.message;throw error;}finally{state.scanning=false;state.render();}}),'button quiet');
-        const utilities=bar();utilities.append(button('添加字幕版本',()=>{state.importMode='add';state.replaceGroup=undefined;importCard.open=true;state.render();importCard.scrollIntoView?.({block:'nearest'});}),scanControl);
+        const utilities=bar();utilities.append(button('导入字幕',()=>{state.importMode='add';state.replaceGroup=undefined;importCard.open=true;state.render();importCard.scrollIntoView?.({block:'nearest'});}),scanControl);
+        utilities.append(button('从已有视频版本复用字幕',()=>reuse.open()));
         overview.append(info,utilities);host.appendChild(overview);
         statusHost=el('div');host.appendChild(statusHost);
         versionHost=el('div','subtitle-version-list');host.appendChild(versionHost);
         inbox=require('./subtitle-inbox-ui.cjs').mount({ipc,node,button,notice,host,work,onSelect:async files=>{state.files=files;state.folder='';state.plan=null;importCard.open=true;state.render();await state.preview();}});
+        reuse=require('./subtitle-reuse.cjs').mount({host,node,button,action,complete:async()=>{await ipc.invoke('subtitles:refresh',work.id);await reload();},notice,setBusy:value=>{state.busy=value;state.render();}});
         renderImport();renderFiles();
       }
       summaryText.textContent=state.loading?'正在读取已有检测结果…':summaryLabel(state.report?.summary||work.SubtitleSummary);
@@ -45,6 +48,7 @@ function create({ipc,node,button,notice,refresh}){
       if(state.error){const error=el('p','subtitle-feedback error','读取或检测失败：'+state.error+'。可重新点击“检测本剧字幕”。');error.setAttribute('role','alert');statusHost.appendChild(error);}
       if(state.scanning){const status=el('p','subtitle-feedback','正在后台读取本剧字幕轨道，可继续浏览或切换页面。');status.setAttribute('role','status');statusHost.appendChild(status);}
       drawVersions();
+      reuse.render(state.context,state.inventory,state.busy||state.scanning||state.loading);
       syncImport();preserveInteraction(importPreview,()=>{importPreview.replaceChildren();renderPreview();});
       const lock=Boolean(state.scanning||state.busy||state.marking);
       if(lastReport!==state.report||lastFileLock!==lock){lastReport=state.report;lastFileLock=lock;drawFiles?.();}
@@ -59,14 +63,14 @@ function create({ipc,node,button,notice,refresh}){
         const controls=bar(),files=el('details','subtitle-version-files');files.append(el('summary','','文件明细 · '+group.files.length));
         for(const file of group.files){const row=el('div','subtitle-version-file');row.append(el('span','',path.basename(file.path)),el('small','',path.basename(file.video)));row.title=file.path;files.append(row);}
         controls.append(button('查看字幕文件',()=>{files.open=!files.open;}));
-        const replace=button('替换字幕版本',()=>{state.replaceGroup=group.id;state.importMode='replace';state.files=[];state.folder='';state.plan=null;importCard.open=true;state.render();importCard.scrollIntoView?.({block:'nearest'});});
-        const remove=button('移除字幕版本',safe(async()=>{state.busy=true;state.render();try{const result=await action('subtitle-manage',{ids:state.context.tasks.map(task=>task.id),videos:state.inventory.videos,mode:'remove',group:group.id,token:group.token});if(result.cancelled)return;if(result.warning)notice(result.warning);await reload();}finally{state.busy=false;state.render();}}));
+        const replace=button('替换外挂字幕',()=>{state.replaceGroup=group.id;state.importMode='replace';state.files=[];state.folder='';state.plan=null;importCard.open=true;state.render();importCard.scrollIntoView?.({block:'nearest'});});
+        const remove=button('移除外挂字幕',safe(async()=>{state.busy=true;state.render();try{const result=await action('subtitle-manage',{ids:state.context.tasks.map(task=>task.id),videos:state.inventory.videos,mode:'remove',group:group.id,token:group.token});if(result.cancelled)return;if(result.warning)notice(result.warning);await reload();}finally{state.busy=false;state.render();}}));
         replace.disabled=remove.disabled=Boolean(state.busy||state.scanning||!group.token||state.inventory?.pending);controls.append(replace,remove);
         line.append(copy,controls);section.append(line,files);versionHost.append(section);
       }
       const internal=(state.report?.files||[]).filter(file=>file.internal?.length);
       if(internal.length){const line=el('div','subtitle-version-line subtitle-internal');line.append(el('strong','','内封字幕'),el('small','',versions.coverage(internal.map(file=>file.path),state.context,state.report)+' · 随视频保留'));versionHost.append(line);}
-      if(!groups.length&&!internal.length)versionHost.append(hint(state.loading?'正在读取字幕…':'暂无外挂字幕版本，可从右上角添加。'));
+      if(!groups.length&&!internal.length)versionHost.append(hint(state.loading?'正在读取字幕…':'暂无外挂字幕，可从右上角添加。'));
     }
     function renderImport(){
       const card=el('details','subtitle-import subtitle-import-compact');importCard=card;card.open=Boolean(selected||state.files.length||state.folder||state.importMode==='replace');card.append(el('summary','','导入字幕'));
@@ -107,12 +111,12 @@ function create({ipc,node,button,notice,refresh}){
       if(!state.plan)return;const plan=state.plan;
       if(!plan.rows.length){importPreview.appendChild(hint('所选来源未找到支持的字幕文件'));return;}
       const resultHeading=el('div','section-heading subtitle-preview-heading');resultHeading.append(el('h3','','核对导入匹配'),el('small','',plan.rows.length+' 个字幕 · 目标为空的文件将跳过'));importPreview.appendChild(resultHeading);
-      const batch=el('div','subtitle-batch-controls'),mode=el('select');mode.setAttribute('aria-label','导入方式');mode.add(new Option('新增版本','add'));mode.add(new Option('替换已有版本','replace'));mode.value=state.importMode||'add';mode.disabled=state.busy;
+      const batch=el('div','subtitle-batch-controls'),mode=el('select');mode.setAttribute('aria-label','导入方式');mode.add(new Option('新增外挂','add'));mode.add(new Option('替换已有外挂','replace'));mode.value=state.importMode||'add';mode.disabled=state.busy;
       mode.onchange=()=>{state.importMode=mode.value;state.render();};batch.append(field('方式',mode));
       if(mode.value==='replace'){
-        const target=el('select');target.setAttribute('aria-label','替换的字幕版本');target.add(new Option('选择旧字幕版本','__none__'));
+        const target=el('select');target.setAttribute('aria-label','替换的外挂字幕');target.add(new Option('选择已有外挂','__none__'));
         for(const group of state.inventory?.groups||[])target.add(new Option(versions.label(group.suffix),group.id));target.value=state.replaceGroup??'__none__';target.disabled=state.busy;
-        target.onchange=()=>{state.replaceGroup=target.value;state.render();};batch.append(field('旧版本',target));
+        target.onchange=()=>{state.replaceGroup=target.value;state.render();};batch.append(field('已有外挂',target));
       }
       const language=el('select');language.setAttribute('aria-label','批量字幕语言');for(const [value,label]of [['keep','保留识别语言'],['','自定义'],['chs','简中'],['cht','繁中'],['jpsc','简日'],['jptc','繁日'],['en','英语']])language.add(new Option(label,value));language.value=state.batchLanguage??'keep';language.onchange=()=>{state.batchLanguage=language.value;};
       const groupInput=input(state.batchGroup||'');groupInput.placeholder='字幕组或自定义后缀';groupInput.setAttribute('aria-label','批量字幕组');groupInput.oninput=()=>{state.batchGroup=groupInput.value;};
@@ -125,9 +129,9 @@ function create({ipc,node,button,notice,refresh}){
         const section=el('details','subtitle-import-row');section.open=state.importExpanded.has(row.source)||!row.videos.length;section.ontoggle=()=>{if(section.open)state.importExpanded.add(row.source);else state.importExpanded.delete(row.source);};
         const heading=el('summary','subtitle-match-summary'),title=el('div','subtitle-row-title'),targetLabel=el('small','subtitle-match-target'),status=el('span');
         title.append(el('strong','',path.basename(row.source)),targetLabel);heading.append(title,status);section.appendChild(heading);
-        function updateTargets(){targetLabel.textContent=row.videos.length?'已选 '+row.videos.length+' 个版本：'+row.videos.map(file=>path.basename(file)).join('、'):'未选择 · 默认跳过';status.textContent=row.videos.length?'已选择':'需确认';status.className='subtitle-status '+(row.videos.length?'present':'unknown');updateImportCount();}
+        function updateTargets(){targetLabel.textContent=row.videos.length?'已选 '+row.videos.length+' 个视频：'+row.videos.map(file=>path.basename(file)).join('、'):'未选择 · 默认跳过';status.textContent=row.videos.length?'已选择':'需确认';status.className='subtitle-status '+(row.videos.length?'present':'unknown');updateImportCount();}
         const body=el('div','subtitle-row-body');body.appendChild(hint(row.source));
-        const targets=el('fieldset','subtitle-targets');targets.append(el('legend','','本剧的目标视频（可多选）'),hint('可同时勾选多个版本；不勾选则跳过这条字幕。'));
+        const targets=el('fieldset','subtitle-targets');targets.append(el('legend','','本剧的目标视频（可多选）'),hint('可同时勾选多个视频；不勾选则跳过这条字幕。'));
         const choices=el('div','subtitle-target-list'),candidates=new Set((row.candidates||[]).map(normalized));
         const values=[...plan.ownership.values()].sort((a,b)=>Number(candidates.has(normalized(b.path)))-Number(candidates.has(normalized(a.path))));
         for(const value of values){
@@ -164,13 +168,13 @@ function create({ipc,node,button,notice,refresh}){
       for(const row of plan.rows)for(const video of row.videos){const suffix=String(row.suffix||'').replace(/^\./,'');const target=normalized(path.join(path.dirname(video),path.basename(video,path.extname(video))+(suffix?'.'+suffix:'')+path.extname(row.source).toLowerCase()));if(destinations.has(target))conflict=true;if(existing.has(target)&&!replaceable.has(target))overwrite=true;destinations.add(target);}
       const retained=group?.videos.filter(video=>!plan.rows.some(row=>row.videos.includes(video))).length||0;
       if(execute)execute.disabled=state.busy||!count||conflict||(mode==='replace'&&!group)||Boolean(state.inventory?.pending);
-      if(label)label.textContent='将导入 '+count+' 份字幕（'+selected+' 个源文件） · 跳过 '+(plan.rows.length-selected)+' 个'+(conflict?' · 多个源文件写入同一目标，请修改后缀或跳过重复项':overwrite?' · 目标重名，点击“确认并导入字幕”将直接替换':mode==='replace'?' · 未匹配的 '+retained+' 个旧字幕视频保留':' · 新增版本，保留已有字幕');
+      if(label)label.textContent='将导入 '+count+' 份字幕（'+selected+' 个源文件） · 跳过 '+(plan.rows.length-selected)+' 个'+(conflict?' · 多个源文件写入同一目标，请修改后缀或跳过重复项':overwrite?' · 目标重名，点击“确认并导入字幕”将直接替换':mode==='replace'?' · 未匹配的 '+retained+' 个旧字幕视频保留':' · 新增外挂，保留已有字幕');
       if(label)label.title='下载包有未处理字幕时保留；全部导入或明确放弃剩余文件后清理。手动选择的外部文件不会清理。';
     }
     function renderFiles(){
-      const section=el('details','subtitle-results subtitle-detection-details');section.append(el('summary','','检测详情'));const heading=el('div','section-heading');heading.append(el('h3','','视频文件'),el('small','', '0 个版本'));section.appendChild(heading);
+      const section=el('details','subtitle-results subtitle-detection-details');section.append(el('summary','','检测详情'));const heading=el('div','section-heading');heading.append(el('h3','','视频文件'),el('small','', '0 个视频'));section.appendChild(heading);
       const toolbar=el('div','subtitle-result-toolbar'),search=input(state.query);search.placeholder='搜索视频文件名或路径…';search.setAttribute('aria-label','搜索字幕检测结果');
-      const filter=el('select');filter.setAttribute('aria-label','筛选字幕检测状态');for(const [value,text] of [['all','全部状态'],['present','有字幕'],['unknown','未检测 / 待确认'],['missing','已确认无字幕'],['error','检测异常 / 离线']])filter.add(new Option(text,value));filter.value=state.filter;
+      const filter=el('select');filter.setAttribute('aria-label','筛选字幕检测状态');for(const [value,text] of [['all','全部状态'],['present','有字幕'],['unknown','尚未检测 / 硬字幕待确认'],['missing','已确认无字幕'],['error','检测异常 / 离线']])filter.add(new Option(text,value));filter.value=state.filter;
       const manual=el('select');manual.setAttribute('aria-label','全部视频的人工确认');
       for(const [value,text]of [['burned','画面内嵌字幕'],['none','没有字幕'],['','清除人工确认']])manual.add(new Option(text,value));manual.value='burned';
       const confirmAll=button('确认全部',safe(async()=>{state.marking=true;state.render();try{state.report=await ipc.invoke('subtitles:mark',{id:work.id,all:true,value:manual.value});await refresh();notice('已更新本作品全部视频的人工确认');}finally{state.marking=false;state.render();}}),'button quiet');
@@ -178,7 +182,7 @@ function create({ipc,node,button,notice,refresh}){
       const confirmation=el('div','subtitle-bulk-confirm');confirmation.append(field('人工确认',manual),confirmAll);
       toolbar.append(search,filter);section.append(toolbar,confirmation);const list=el('div','subtitle-file-list'),pager=el('div','subtitle-pagination');section.append(list,pager);host.appendChild(section);
       function draw(){preserveInteraction(list,()=>{
-        const report=state.report||{files:[]};heading.children[1].textContent=(report.files||[]).length+' 个版本';
+        const report=state.report||{files:[]};heading.children[1].textContent=(report.files||[]).length+' 个视频';
         manual.disabled=confirmAll.disabled=Boolean(state.loading||state.scanning||state.busy||state.marking||!report.files?.length);
         list.replaceChildren();pager.replaceChildren();
         const query=state.query.trim().toLocaleLowerCase(),files=(report.files||[]).filter(file=>(state.filter==='all'||fileStatus(file)===state.filter)&&(!query||file.path.toLocaleLowerCase().includes(query)));
@@ -186,7 +190,7 @@ function create({ipc,node,button,notice,refresh}){
         if(!files.length){const empty=el('div','subtitle-empty');empty.append(el('strong','',report.files?.length?'没有符合条件的视频':'暂无已登记的视频文件'),hint(report.files?.length?'试试其他关键词或字幕状态。':'先将视频整理入库，再检测字幕或导入外挂。'));list.appendChild(empty);}
         for(const file of files.slice(state.filePage*20,(state.filePage+1)*20)){
           const card=el('details','subtitle-file');card.open=state.expanded.has(file.path);card.ontoggle=()=>{if(card.open)state.expanded.add(file.path);else state.expanded.delete(file.path);};
-          const stateName=fileStatus(file),title=el('div','subtitle-row-title');title.append(el('strong','',path.basename(file.path)),el('small','',file.label||'字幕未检测 / 未知'));
+          const stateName=fileStatus(file),title=el('div','subtitle-row-title');title.append(el('strong','',path.basename(file.path)),el('small','',file.label||'尚未检测'));
           const summary=el('summary','subtitle-file-summary');summary.append(title,el('span','subtitle-status '+stateName,{present:'有字幕',missing:'已确认无字幕',error:'需处理',unknown:'待确认'}[stateName]));card.appendChild(summary);
           const body=el('div','subtitle-row-body'),tracks=el('div','subtitle-tracks');
           for(const track of file.internal||[])tracks.appendChild(el('p','subtitle-track','内封 · '+[track.language||'语言未知',track.codec,track.title].filter(Boolean).join(' · ')));
@@ -208,7 +212,7 @@ function create({ipc,node,button,notice,refresh}){
         label:isPreview?'字幕导入预览分页':'字幕文件分页',onChange:value=>change(value-1)}));
     }
     state.render=render;
-    if(!state.loading&&!state.scanning&&!state.busy){state.loading=true;render();ipc.invoke('subtitles:details',work.id).then(async report=>{state.report=report;state.error='';await loadVersions();}).catch(error=>{state.error=error.message;notice(error.message);}).finally(()=>{state.loading=false;state.render();});}else render();
+    if((!state.loaded||state.sourceKey!==sourceKey)&&!state.loading&&!state.scanning&&!state.busy){state.loading=true;render();ipc.invoke('subtitles:details',work.id).then(async report=>{state.report=report;state.error='';await loadVersions();state.loaded=true;state.sourceKey=sourceKey;}).catch(error=>{state.error=error.message;notice(error.message);}).finally(()=>{state.loading=false;state.render();});}else render();
     if(selected)queueMicrotask(async()=>{if(host.isConnected){await state.preview?.();const viewport=host.closest?.('#content');if(host.isConnected&&state.plan&&viewport)viewport.scrollTop+=importPreview.getBoundingClientRect().top-viewport.getBoundingClientRect().top;}});
 
   }
@@ -217,6 +221,12 @@ function create({ipc,node,button,notice,refresh}){
     if(!Array.isArray(files)||!files.length||files.some(file=>typeof file!=='string'||!file.trim()))throw Error('没有可用于匹配的字幕文件');
     pendingFiles.set(work.id,[...files]);
   }
-  return {mount,prepare};
+  async function refreshDetection(id){
+    const state=states.get(id);
+    if(!state?.render)return;
+    state.report=await ipc.invoke('subtitles:details',id);
+    state.render();
+  }
+  return {mount,prepare,refreshDetection};
 }
 module.exports={create,fileStatus};

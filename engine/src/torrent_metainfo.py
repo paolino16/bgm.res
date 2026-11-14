@@ -2,13 +2,14 @@
 import hashlib
 
 
-def read_metainfo(data):
+def read_metainfo(data, *, raw_info=False):
     pos = 0
     count = 0
     digest = None
+    encoded_info = None
 
     def read(depth):
-        nonlocal pos, count, digest
+        nonlocal pos, count, digest, encoded_info
         count += 1
         if depth > 80 or count > 500000 or pos >= len(data):
             raise ValueError('种子元数据无效或过大')
@@ -26,7 +27,8 @@ def read_metainfo(data):
                     start = pos
                     value[item] = read(depth+1)
                     if depth == 0 and item == b'info':
-                        digest = hashlib.sha1(data[start:pos]).hexdigest()
+                        encoded_info = data[start:pos]
+                        digest = hashlib.sha1(encoded_info).hexdigest()
             pos += 1
             return value
         if tag == b'i':
@@ -46,10 +48,10 @@ def read_metainfo(data):
     document = read(0)
     if pos != len(data) or not digest or not isinstance(document.get(b'info'), dict):
         raise ValueError('种子缺少有效元数据')
-    return digest, document[b'info']
+    return (digest, document[b'info'], encoded_info) if raw_info else (digest, document[b'info'])
 
 
-def file_listing(info):
+def file_listing(info, *, include_padding=False):
     def label(item):
         if not isinstance(item, bytes) or not item:
             raise ValueError('种子文件名无效')
@@ -65,8 +67,9 @@ def file_listing(info):
         length = item.get(b'length')
         if not isinstance(length, int) or length < 0:
             raise ValueError('种子文件大小无效')
-        if b'p' not in item.get(b'attr', b''):
-            files.append({'path': '/'.join(parts), 'size': length})
+        padding = b'p' in item.get(b'attr', b'')
+        if not padding or include_padding:
+            files.append({'path': '/'.join(parts), 'size': length, **({'padding': True} if padding else {})})
 
     def walk(parts, tree):
         for key, child in tree.items():

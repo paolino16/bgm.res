@@ -35,20 +35,23 @@ function regularChapters(work,episodes,today){
     const files=new Map(bindings.get(String(episode.id))||[]);
     for(const [key,slot]of matches){used.add(key);for(const file of slot.Versions||[{path:slot.AbsolutePath||(slot.URL&&path.resolve(work.URL,slot.URL))}])if(file.path&&!files.has(normalized(file.path)))files.set(normalized(file.path),file);}
     const all=[...files.values()],usable=all.filter(file=>!file.availability||file.availability==='available');
+    const coveredByCollection=all.some(file=>file.collection&&(file.episodeIds||[]).map(String).includes(String(episode.id)));
     const future=/^\d{4}-\d{2}-\d{2}$/.test(episode.airdate||'')&&episode.airdate>today;
-    return {...episode,slotKeys:matches.map(([key])=>key),files:all,usable,state:all.length?(usable.length?'mapped':'unavailable'):future?'upcoming':'unmapped'};
+    return {...episode,slotKeys:matches.map(([key])=>key),files:all,usable,coveredByCollection,state:all.length?(usable.length?'mapped':'unavailable'):future?'upcoming':'unmapped'};
   }).sort((a,b)=>Number(a.sort??a.ep??0)-Number(b.sort??b.ep??0)||Number(a.id)-Number(b.id));
   return {rows,unmatchedSlots:slots.filter(([key])=>!used.has(key)),
     missing:rows.filter(row=>row.state==='unmapped'),unavailable:rows.filter(row=>row.state==='unavailable'),upcoming:rows.filter(row=>row.state==='upcoming')};
 }
-function specialChapters(work,episodes){
+function specialChapters(work,episodes,today){
+  if(!today){const now=new Date();today=[now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-');}
   const bindings=episodeBindings(work);
   const groups=new Map();
   for(const episode of episodes){const type=Number(episode.type);if(!Number.isInteger(type)||type===0||type<0)continue;
     const category=types[type]||{title:'其他章节（类型 '+type+'）',code:'其他'};
     if(!groups.has(type))groups.set(type,{type,...category,rows:[]});
     const files=[...(bindings.get(String(episode.id))?.values()||[])];const usable=files.filter(file=>!file.availability||file.availability==='available');
-    groups.get(type).rows.push({...episode,files,usable,state:!files.length?'unmapped':!usable.length?'unavailable':'mapped'});
+    const future=/^\d{4}-\d{2}-\d{2}$/.test(episode.airdate||'')&&episode.airdate>today;
+    groups.get(type).rows.push({...episode,files,usable,state:!files.length?(future?'upcoming':'unmapped'):!usable.length?'unavailable':'mapped'});
   }
   return [...groups.values()].sort((a,b)=>a.type-b.type).map(group=>({...group,rows:group.rows.sort((a,b)=>Number(a.sort??a.ep??0)-Number(b.sort??b.ep??0)||Number(a.id)-Number(b.id))}));
 }

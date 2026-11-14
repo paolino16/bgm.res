@@ -9,7 +9,7 @@ async function fixture(t,extra={}){
  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'bgm-cadens-'));t.after(()=>fs.rm(directory,{recursive:true,force:true}));
  const exe=await program(directory,'0.1.0'),video=path.join(directory,'中文 视频 [Group].mkv');await fs.writeFile(video,'video');
  let data={path:exe,automatic:true};const events=[],launched=[];
- const manager=new CadensView({directory,store:{get:()=>data,set:(_k,v)=>{data=v;}},notify:e=>events.push(e),latest:async()=>releaseInfo(release),isRunning:async()=>false,
+ const manager=new CadensView({directory,store:{get:()=>data,set:(_k,v)=>{data=v;}},notify:e=>events.push(e),latest:async()=>releaseInfo(release),isRunning:async()=>false,adaptPerformance:async()=>{},
   launchFile:async(exe,file,onExit)=>{launched.push({exe,file,onExit});},downloadFile:async(_asset,zip)=>fs.writeFile(zip,'zip'),extractFile:async(_zip,folder)=>{await program(folder,'0.3.0');},...extra});
  return {manager,video,exe,events,launched,data:()=>data,directory};
 }
@@ -17,6 +17,10 @@ test('numeric stable versions and official Windows portable asset only',()=>{
  assert.equal(newer('0.10.0','0.3.0'),true);assert.equal(newer('0.3.0','0.3.0'),false);assert.equal(newer('0.3.0-beta','0.1.0'),false);
  assert.equal(releaseInfo(release).version,'0.3.0');assert.throws(()=>releaseInfo({...release,prerelease:true}));
  assert.throws(()=>releaseInfo({...release,assets:[{...release.assets[0],browser_download_url:'https://example.com/app.zip'}]}),/地址/);
+});
+test('new installations do not expose a machine-specific CadensView path',async()=>{
+ const manager=new CadensView({directory:process.cwd(),store:{get:()=>({}),set:()=>{}},isRunning:async()=>false});
+ const state=await manager.status();assert.equal(state.path,'');assert.equal(state.error,undefined);
 });
 test('launches the exact Unicode video; duplicate opens do not create another process',async t=>{
  const f=await fixture(t);await Promise.all([f.manager.open(f.video),f.manager.open(f.video)]);assert.equal(f.launched.length,1);assert.equal(f.launched[0].file,f.video);
@@ -97,14 +101,23 @@ test('pending update keeps rollback until activation, and running program preven
  await f.manager.pruneVersions();assert.equal((await fs.readdir(root)).length,3);assert.equal(f.data().path,v3);await fs.access(v2);
  busy=false;await f.manager.applyPending();assert.equal((await fs.readdir(root)).length,2);await assert.rejects(fs.access(v2));await fs.access(v3);
 });
-test('cleanup ignores arbitrary folders, incomplete installs and directory links',async t=>{
+test('cleanup ignores other profiles, arbitrary folders, incomplete installs and directory links',async t=>{
  const f=await fixture(t),root=path.join(f.directory,'cadensview','versions');await fs.mkdir(root,{recursive:true});
  const uuid=require('node:crypto').randomUUID;
  const managed=path.join(root,'0.0.1-'+uuid());const old=await program(managed,'0.0.1');
+ const owned=path.join(root,'0.0.0-'+uuid());const ownedOld=await program(owned,'0.0.0');await fs.writeFile(path.join(owned,'.bgm-owner'),f.manager.ownerId);
  const foreign=path.join(root,'personal-files');await fs.mkdir(foreign);await fs.writeFile(path.join(foreign,'notes.txt'),'keep');
  const partial=path.join(root,'0.0.2-'+uuid());await fs.mkdir(partial);await fs.writeFile(path.join(partial,'data.txt'),'keep');
  const outside=path.join(f.directory,'outside');await program(outside,'0.0.3');const link=path.join(root,'0.0.3-'+uuid());await fs.symlink(outside,link,process.platform==='win32'?'junction':'dir');
- await f.manager.pruneVersions();await assert.rejects(fs.access(old));await fs.access(foreign);await fs.access(partial);await fs.access(link);await fs.access(outside);
+ await f.manager.pruneVersions();await fs.access(old);await assert.rejects(fs.access(ownedOld));await fs.access(foreign);await fs.access(partial);await fs.access(link);await fs.access(outside);
+});
+test('one profile never prunes a complete package installed by another profile',async t=>{
+ const shared=await fs.mkdtemp(path.join(os.tmpdir(),'bgm-cadens-shared-'));t.after(()=>fs.rm(shared,{recursive:true,force:true}));
+ const first=await fixture(t,{versionsRoot:shared}),second=await fixture(t,{versionsRoot:shared});
+ await first.manager.install();const installed=first.data().path;
+ await second.manager.pruneVersions();
+ await fs.access(installed);
+ assert.notEqual(first.manager.ownerId,second.manager.ownerId);
 });
 test('cleanup errors preserve the active version and retry on the next idle pass',async t=>{
  const f=await fixture(t);let fail=true;f.manager.doPruneVersions=async()=>{if(fail)throw Error('file busy');if(f.manager.config().cleanupError)f.manager.save({cleanupError:''});};
@@ -153,4 +166,12 @@ test('an existing early color preference upgrades from its original QML backup',
  const f=await fixture(t),qml=path.join(path.dirname(f.exe),'_internal','shotlab','Main.qml'),original=await fs.readFile(qml,'utf8');
  await fs.writeFile(qml+'.bgm-original',original);await fs.writeFile(qml,'// bgm.res: manual color analysis\nApplicationWindow {\nComponent.onCompleted: workspace.statistics.cancelColors()\n}');
  await applyAnalysisDefaults(f.exe);const patched=await fs.readFile(qml,'utf8');assert.match(patched,/manual color analysis v2/);assert.match(patched,/Qt.callLater/);assert.equal(await fs.readFile(qml+'.bgm-original','utf8'),original);
+});
+test('performance adaptation runs before launch and on updated packages',async t=>{
+ const adapted=[];const f=await fixture(t,{adaptPerformance:async exe=>adapted.push(exe)});await f.manager.open(f.video);assert.deepEqual(adapted,[f.exe]);
+ await f.manager.open(f.video);assert.equal(adapted.length,1);await f.manager.install();assert.equal(adapted.length,2);
+});
+test('unavailable optional optimization keeps video launches and updates usable',async t=>{
+ const f=await fixture(t,{adaptPerformance:async()=>{throw Error('executable busy');}});await f.manager.open(f.video);assert.equal(f.launched.length,1);assert.ok(f.events.some(e=>e.event==='warning'));
+ const state=await f.manager.install();assert.equal(state.version,'0.3.0');
 });

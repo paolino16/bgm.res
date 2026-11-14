@@ -73,6 +73,38 @@ class LifecycleTests(unittest.TestCase):
                 state.tick()
                 state.stop.assert_called()
 
+    def test_running_ai_job_can_be_cancelled(self):
+        state = Lifecycle()
+        started, aborted = threading.Event(), threading.Event()
+
+        def work(action, body):
+            control = body['_cancel_control']
+            control['abort'] = aborted.set
+            started.set()
+            control['event'].wait(5)
+            from src.ai.bangumi_deepseek import AIReviewCancelled
+            raise AIReviewCancelled('AI 检测已取消，原方案保留')
+
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(integration_api, 'DATA_PATH', Path(folder)), \
+             patch.object(integration_api, 'perform', side_effect=work):
+            app = create_app(state)
+            headers = {'x-bgm-token': json.loads(Path(folder, 'desktop-api.json').read_text())['token']}
+            with TestClient(app) as client:
+                identifier = client.post('/integration/v1/action/deepseek-plan', headers=headers,
+                                         json={'id': 'one'}).json()['job_id']
+                self.assertTrue(started.wait(2))
+                response = client.post('/integration/v1/jobs/' + identifier + '/cancel', headers=headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(aborted.wait(2))
+                for _ in range(100):
+                    job = client.get('/integration/v1/jobs/' + identifier, headers=headers).json()
+                    if job['state'] == 'cancelled':
+                        break
+                    time.sleep(.01)
+                self.assertEqual(job['state'], 'cancelled')
+                self.assertIn('原方案保留', job['error'])
+
 
 
 class DesktopImportsTests(unittest.TestCase):

@@ -22,7 +22,7 @@ def main():
     index = media.FrameIndex.load(args.index)
     limit = min(args.frames, len(index.pts)) if args.frames else len(index.pts)
 
-    def configure(stream):
+    def configure(stream, bulk=False):
         stream.thread_type = 'AUTO'
         stream.codec_context.thread_count = args.threads
     media.configure_video_decoder = configure

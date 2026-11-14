@@ -10,8 +10,13 @@ function normalizeAirDate(value){
 }
 function airDate(work){return normalizeAirDate(work.AirDate)||normalizeAirDate(String(work.Year||''));}
 function airDateLabel(work){const date=airDate(work);return date?'开播：'+date+(date.length===10?'':'（具体日期未知）'):'开播日期未知';}
-function compareAirDates(a,b){
-  const key=work=>{const date=airDate(work);if(!date)return 0;const parts=date.split('-');return Number(parts[0])*10000+Number(parts[1]||0)*100+Number(parts[2]||0);};
-  return key(b)-key(a)||String(a.Name||'').localeCompare(String(b.Name||''),'zh-CN',{numeric:true});
+function airDateKey(work){
+  const date=airDate(work);
+  if(!date)return 0;
+  const [year,month=0,day=0]=date.split('-');
+  return Number(year)*10000+Number(month)*100+Number(day);
 }
-module.exports={normalizeAirDate,airDate,airDateLabel,compareAirDates};
+function compareAirDates(a,b){
+  return airDateKey(b)-airDateKey(a)||String(a.Name||'').localeCompare(String(b.Name||''),'zh-CN',{numeric:true});
+}
+module.exports={normalizeAirDate,airDate,airDateLabel,airDateKey,compareAirDates};

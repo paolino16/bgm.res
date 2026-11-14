@@ -5,6 +5,7 @@ test('failed or truncated later pages never turn into a partial missing-file cat
 test('special cards use explicit IDs, retain unmapped chapters, and group OP/ED separately',()=>{const file=path.resolve('SP01.mkv'),alt=path.resolve('SP01-v2.mkv');const work={bgmID:'42',EPDetails:{EP1:{EpisodeID:'100',Versions:[{path:path.resolve('EP01.mkv')}]}},RenameBinding:{resources:[{path:file,episodeId:'200',type:1},{path:alt,episodeId:'200',type:1},{path:path.resolve('SP02.mkv'),episodeId:null,type:1}],files:[{path:file,episodeId:'200',availability:'available'}]}};
  const groups=specialChapters(work,[{id:100,type:0,sort:1},{id:200,type:1,sort:1,name:'OVA'},{id:201,type:1,sort:2,name:'SP2'},{id:300,type:2,sort:1},{id:400,type:3,sort:1}]);assert.deepEqual(groups.map(g=>g.type),[1,2,3]);assert.equal(groups[0].rows[0].state,'mapped');assert.equal(groups[0].rows[0].files.length,2);assert.equal(groups[0].rows[1].state,'unmapped');assert.equal(groups[1].rows[0].state,'unmapped');});
 test('legacy SP bindings and unavailable mapped files remain distinct from unbound files',()=>{const file=path.resolve('legacy-sp.mkv');const groups=specialChapters({URL:path.dirname(file),SPDetails:{SP1:{EpisodeID:'20',URL:path.basename(file)}},RenameBinding:{invalidResources:[{episodeId:'20',path:file,availability:'missing'}]}},[{id:20,type:1,sort:12.5},{id:21,type:1,sort:2}]);assert.equal(groups[0].rows[0].id,21);assert.equal(groups[0].rows[0].state,'unmapped');assert.equal(groups[0].rows[1].state,'unavailable');});
+test('future special chapters use the same upcoming state as regular chapters',()=>{const groups=specialChapters({},[{id:20,type:1,sort:1,airdate:'2099-01-02'}],'2099-01-01');assert.equal(groups[0].rows[0].state,'upcoming');});
 
 test('regular catalogue exposes missing episodes and distinguishes unavailable and upcoming files',()=>{
  const file=path.resolve('ep1.mkv'),missing=path.resolve('ep3.mkv');
@@ -12,7 +13,7 @@ test('regular catalogue exposes missing episodes and distinguishes unavailable a
  const catalog=[{id:101,type:0,sort:1},{id:102,type:0,sort:2},{id:103,type:0,sort:3},{id:104,type:0,sort:4,airdate:'2099-01-01'},{id:200,type:1,sort:1}];
  const report=regularChapters(work,catalog,'2026-11-02');
  assert.deepEqual(report.rows.map(r=>r.state),['mapped','unmapped','unavailable','upcoming']);
- assert.equal(report.rows[0].files.length,2);assert.deepEqual(report.missing.map(r=>r.id),[102]);assert.deepEqual(report.unavailable.map(r=>r.id),[103]);assert.equal(report.unmatchedSlots.length,0);
+ assert.equal(report.rows[0].files.length,2);assert.equal(report.rows[0].coveredByCollection,false);assert.deepEqual(report.missing.map(r=>r.id),[102]);assert.deepEqual(report.unavailable.map(r=>r.id),[103]);assert.equal(report.unmatchedSlots.length,0);
 });
 
 test('regular mapping never uses local sequence index across an episode gap',()=>{

@@ -66,13 +66,21 @@ def bracketed_release(name):
     """Read [group][title]...[year][release tags] as separate fields."""
     if not re.fullmatch(r'(?:\s*\[[^\[\]]+\])+\s*', name):
         return None
-    from .release_group import valid_group, technical_group
+    from .release_group import valid_group, technical_group, is_known_group
     blocks = [block.strip() for block in re.findall(r'\[([^\[\]]+)\]', name)]
     blocks = [block for block in blocks if not re.fullmatch(r'(?i)[248]K(?:[_ -]HDR)?', block)]
+    while len(blocks) > 2 and is_known_group(blocks[0]) and is_known_group(blocks[1]):
+        blocks.pop(0)
     if len(blocks) < 2:
         return None
     if not valid_group(blocks[0]):
         return None
+    # A release may consist of only [group][title], without year or codec tags.
+    # Handle it before generic tag removal can merge the group into the query.
+    if (len(blocks) == 2 and valid_group(blocks[1])
+            and not re.fullmatch(r'(?:19|20)\d{2}\u7248?', blocks[1])
+            and blocks[1].casefold() not in FOLDER_PLATFORMS):
+        return [(blocks[1], 0)], None
     for index in range(2, len(blocks)):
         if not re.fullmatch(r'(?:19|20)\d{2}版?', blocks[index]):
             continue
@@ -93,6 +101,8 @@ def bracketed_release(name):
 
 
 class Rename:
+    download_title: Optional[str] = None
+
     def __init__(self):
         self.BANGUMI_PATH = Path(cm.get_config('bangumi_path'))
         self.MOVIE_PATH = Path(cm.get_config('movie_path'))
@@ -113,7 +123,7 @@ class Rename:
         from .release_group import release_group
         subtitle_group = release_group(path.name)
         if subtitle_group:
-            logger.info(f'[处理任务] 识别字幕组：{subtitle_group}')
+            logger.info(f'[处理任务] 识别发布组：{subtitle_group}')
             return subtitle_group
         groups = set()
         if path.is_dir():
@@ -125,7 +135,7 @@ class Rename:
             if group := release_group(path.parent.name):
                 groups.add(group)
         subtitle_group = next(iter(groups)) if len(groups) == 1 else ''
-        logger.info(f'[处理任务] 识别字幕组：{subtitle_group or "无"}')
+        logger.info(f'[处理任务] 识别发布组：{subtitle_group or "无"}')
         return subtitle_group
 
     def get_episode_filename(
@@ -192,6 +202,9 @@ class Rename:
         return rtpath_name, year
 
     def search_folder_context(self, path: Path):
+        if self.download_title:
+            release = bracketed_release(self.download_title)
+            return self.download_title, release[1] if release else None, season_hint(self.download_title)
         current = path
         platforms = None
         season = None
@@ -233,8 +246,15 @@ class Rename:
             if fractional_title:
                 return [(' '.join(fractional_title.groups()), 0)]
         release = bracketed_release(source_name)
+        from .release_group import strip_release_groups
         if release:
-            return release[0]
+            return [(cleaned, year) for title, year in release[0]
+                    if (cleaned := strip_release_groups(title))]
+        source_name = strip_release_groups(source_name)
+        # Once group metadata is removed, a lone bracket block is the title.
+        single_title = re.fullmatch(r'\s*(?:\[([^\[\]]+)\]|\u3010([^\u3010\u3011]+)\u3011)\s*', source_name)
+        if single_title:
+            source_name = next(value for value in single_title.groups() if value is not None).strip()
         signer = re.search(r'\]\s*-\s*[^\[\]]+$', source_name)
         if signer:
             source_name = source_name[:signer.start() + 1].rstrip()
@@ -490,7 +510,7 @@ class Rename:
             normalized = str(custom_subtitle_group).strip()
             from .release_group import technical_group
             if normalized and not technical_group(normalized):
-                logger.info(f'[处理任务] 使用指定字幕组：{normalized}')
+                logger.info(f'[处理任务] 使用指定发布组：{normalized}')
                 return normalized
         return self.get_subtitle_group(path)
 
@@ -1339,19 +1359,23 @@ class Rename:
                               'anime_movie_path': str(self.ANIME_MOVIE_PATH),
                               'episodes': catalog, 'bindings': decisions,
                               'task_metadata': dict(self._task_metadata)}
+            suggestions = []
             if not selected or len(selected) == 1:
                 suggestions = related_candidates(decisions, relations)
                 suggestions.extend(sequel_candidates(decisions, catalog, relations, self.search))
-                if suggestions:
-                    native_context['suggested_subjects'] = suggestions
-                    prioritize(self.search, suggestions)
             if isinstance(selected, list) and len(selected) > 1:
                 from .subject_selection import unresolved_bindings
                 from .plan_resolution import load_subject_context
+                from .subject_discovery import related_candidates_for_subjects
                 progress('载入已选择的归属作品')
                 subjects = {sid: load_subject_context(self.search, sid, native_context)
                             for sid in selected if sid != str(info['id'])}
                 decisions = unresolved_bindings(decisions)
+                suggestions = related_candidates_for_subjects(
+                    decisions,
+                    [{'name': name, 'relations': relations}, *subjects.values()],
+                    selected,
+                )
                 # The first ID only anchors the plan schema, never file ownership.
                 self.R = {}
                 self._task_metadata.update(subject_ids=selected, episode_bindings=decisions,
@@ -1359,6 +1383,9 @@ class Rename:
                                        *[{'id': sid, 'name': subject['name']} for sid, subject in subjects.items()]])
                 native_context.update(subjects=subjects, bindings=decisions,
                     requires_subject_assignment=True, task_metadata=dict(self._task_metadata))
+            if suggestions:
+                native_context['suggested_subjects'] = suggestions
+                prioritize(self.search, suggestions)
 
         # 【Step.2】
         # 如果是电影
@@ -1762,6 +1789,7 @@ class Rename:
         return {
             **getattr(self, '_task_metadata', {}),
             **({'source_files': list(map(str, selected_paths()))} if selected_paths() is not None else {}),
+            **({'download_title': self.download_title} if self.download_title else {}),
             'path': str(path),
             'is_anime': is_anime,
             'is_movie': is_movie,

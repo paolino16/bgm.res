@@ -27,18 +27,20 @@ app.whenReady().then(async()=>{
       async function ready(){for(let i=0;i<400;i++){if(document.querySelector('.discovery-results')?.getAttribute('aria-busy')!=='true')return;await wait(10);}throw Error('discovery timed out');}
       document.body.dataset.theme='codex-dark';document.querySelector('#toolbar').hidden=true;
       const localWorks=Array.from({length:900},(_,i)=>({id:'work'+i,bgmID:i+1}));
-      const requests=[];let running=0,peak=0;
+      const requests=[];let running=0,peak=0,statusChecks=0;
+      let refreshRank,rankShift=0;
       const ui=create({node,button,works:()=>localWorks,container:()=>document.querySelector('#content'),setHeader:(title)=>{document.querySelector('#page-title').textContent=title;},
         ipc:{invoke:async(channel,q)=>{
-          if(channel==='discovery:status')return {revision:0,username:'',supportsRankFilters:true,apiTagSorting:true};
+          if(channel==='discovery:status'){statusChecks++;return {revision:0,username:'',supportsRankFilters:true,apiTagSorting:true};}
+          if(channel==='discovery:warmRank')return refreshRank?.();
           if(channel!=='discovery:page')throw Error(channel);
           requests.push(q);peak=Math.max(peak,++running);await wait(10);running--;
           const count=Math.min(q.scan?50:24,1000-q.offset);
-          return {total:1000,count,rows:Array.from({length:count},(_,i)=>({id:q.offset+i+1,rank:q.offset+i+1,name:'测试动画 '+(q.offset+i+1),cn:'',date:'2025-01-01'}))};
+          return {total:1000,count,rows:Array.from({length:count},(_,i)=>({id:q.offset+i+1,rank:rankShift+q.offset+i+1,name:'测试动画 '+(q.offset+i+1),cn:'',date:'2025-01-01'}))};
         }}});
       function toggle(){const control=document.querySelector('.discovery-missing input');control.checked=!control.checked;control.dispatchEvent(new Event('change'));}
       ui.render().then(async()=>{
-        await wait(30);requests.length=0;
+        await wait(30);
         const started=performance.now();toggle();await ready();
         window.filterMs=Math.round(performance.now()-started);
       });
@@ -46,6 +48,8 @@ app.whenReady().then(async()=>{
     assert.equal(await js(`document.querySelector('.discovery-rank').textContent`),'#901');
     assert.equal(await js(`document.querySelectorAll('.discovery-row').length`),24);
     assert.equal(await js(`requests.every(q=>q.scan===true) && peak<=3`),true);
+    assert.equal(await js(`requests.filter(q=>q.offset===0).length`),1,'reuse the batch loaded by ordinary browsing');
+    assert.equal(await js('statusChecks'),1,'local filter changes skip the account status round trip');
     const count=await js('requests.length');
     await js(`wait(80)`);
     assert.equal(await js('requests.length'),count,'no unbounded background scan');
@@ -54,6 +58,9 @@ app.whenReady().then(async()=>{
     await js(`toggle();ready().then(()=>{toggle();return ready();})`);
     assert.equal(await js(`document.querySelector('.discovery-rank').textContent`),'#901');
     assert.equal(await js('requests.filter(q=>q.scan).length'),count,'reuse filtered batches on toggle');
+    await js(`ui.leave();document.querySelector('#content').replaceChildren();ui.render()`);
+    assert.equal(await js(`document.querySelector('.discovery-rank').textContent`),'#901');
+    assert.equal(await js('requests.length'),count,'returning to discovery keeps the filtered pages');
     await js(`localWorks.push({id:'new',bgmID:901});ui.refreshLibrary();ready()`);
     assert.equal(await js(`document.querySelector('.discovery-rank').textContent`),'#902');
     for(const width of [1360,760]){
@@ -62,6 +69,10 @@ app.whenReady().then(async()=>{
       fs.writeFileSync(path.join(out,'filtered-'+width+'.png'),(await win.webContents.capturePage()).toPNG());
     }
     const report=await js('({milliseconds:filterMs,requests:requests.filter(q=>q.scan).length,peak})');
+    await js(`refreshRank=()=>new Promise(resolve=>{window.finishRankRefresh=()=>{refreshRank=null;rankShift=1000;resolve(true);};});ui.render()`);
+    assert.equal(await js(`document.querySelector('.discovery-rank').textContent`),'#902');
+    await js(`finishRankRefresh();wait(0).then(ready)`);
+    assert.equal(await js(`document.querySelector('.discovery-rank').textContent`),'#1902','replace the visible filtered list once the daily cache is ready');
     fs.writeFileSync(path.join(out,'report.json'),JSON.stringify(report,null,2));
     console.log('Discovery filter UI passed:',report);
   }catch(error){fs.writeFileSync(path.join(out,'failure.txt'),error.stack);throw error;}

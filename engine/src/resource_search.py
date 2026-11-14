@@ -287,6 +287,23 @@ def resolve(row, save_dir):
 
 def dispatch(args):
     action = args['action']
+    if action == 'web-seed':
+        import base64
+        from .torrent_metainfo import read_metainfo, file_listing
+        expected = args['hash']
+        data = base64.b64decode(args['data'], validate=True)
+        actual, info, encoded = read_metainfo(data, raw_info=True)
+        if actual != expected or b'pieces' not in info or b'symlink path' in info:
+            raise ValueError('种子哈希不符或不支持 BT v1 分块校验')
+        if any(b'l' in item.get(b'attr', b'') for item in info.get(b'files', [])):
+            raise ValueError('种子包含文件链接')
+        files = file_listing(info, include_padding=True)
+        if any(item.get('padding') for item in files['files']):
+            raise ValueError('此种子包含填充文件')
+        return {**files, 'multi': b'files' in info, 'info': base64.b64encode(encoded).decode('ascii')}
+    if action == 'web-seed-source':
+        import base64
+        return base64.b64encode(fetch_metainfo(args['row'])[0]).decode('ascii')
     if action == 'files':
         from .torrent_metainfo import file_listing
         return file_listing(fetch_metainfo(args['row'])[2])

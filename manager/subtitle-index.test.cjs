@@ -53,3 +53,69 @@ test('batch confirmation validates every file before changing any manual marks',
  assert.ok(index.details(work).files.every(file=>file.manual==='burned'));
  await index.markMany([video,second],'');assert.ok(index.details(work).files.every(file=>file.manual===undefined));
 });
+
+
+test('detection excludes explicit foreign languages and keeps Chinese and unknown cached tracks',async t=>{
+ const {directory,index,video,work}=await fixture(t,async()=>[{language:'eng',subtitleIndex:0},{language:'jpn',title:'简日双语',subtitleIndex:1},{language:'zho',subtitleIndex:2},{language:'und',subtitleIndex:3}]);
+ for(const suffix of ['.en.srt','.jpn.ass','.chs.ass','.jpsc.ass','.custom.ass'])await fs.writeFile(path.join(directory,'Show'+suffix),'subtitle');
+ await index.scan(work);let report=index.details(work);assert.deepEqual(report.files[0].internal.map(t=>t.subtitleIndex),[1,2,3]);assert.equal(report.files[0].external.length,3);assert.equal(index.index.get(require('../js/rename-binding-core.cjs').normalized(video)).internal.length,4);
+ const loaded=new SubtitleIndex({directory});await loaded.load();assert.equal(loaded.details(work).files[0].external.length,3);
+});
+test('foreign-only subtitles do not count as covered',async t=>{const {index,work}=await fixture(t,async()=>[{language:'eng'},{language:'jpn'}]);await index.scan(work);assert.equal(index.details(work).summary.covered,0);assert.equal(index.details(work).files[0].internal.length,0);});
+
+test('non-MKV files keep sidecar detection but discard old embedded results',async t=>{
+  let probes=0;
+  const {directory,index,work}=await fixture(t,async()=>{probes++;return [{codec:'ass'}];});
+  const video=path.join(directory,'Show.mp4');
+  const key=require('../js/rename-binding-core.cjs').normalized(video);
+  await fs.writeFile(video,'video');
+  work.EPDetails.EP1.Versions=[{path:video}];
+  index.index.set(key,{path:video,state:'checked',internal:[{codec:'ass'}],attachments:[{filename:'font.ttf'}]});
+  await index.save();
+  const loaded=new SubtitleIndex({directory,probeFile:async()=>{probes++;return [];}});
+  await loaded.load();
+  assert.match(loaded.details(work).files[0].label,/内封仅检测 MKV/);
+  assert.deepEqual(loaded.index.get(key).attachments,[]);
+  await fs.writeFile(path.join(directory,'Show.ass'),'subtitle');
+  await loaded.scan(work,true);
+  assert.equal(probes,0);
+  assert.equal(loaded.details(work).summary.covered,1);
+});
+
+test('MKV detection reads track and font metadata without loading the font payload or starting a probe',async t=>{
+  const {directory,video,work}=await fixture(t);
+  function element(id,...parts){
+    const data=Buffer.concat(parts.map(part=>Buffer.isBuffer(part)?part:Buffer.from(part)));
+    const size=Buffer.alloc(4);
+    size.writeUInt32BE(0x10000000+data.length);
+    return Buffer.concat([Buffer.from(id,'hex'),size,data]);
+  }
+  const duration=Buffer.alloc(8);
+  duration.writeDoubleBE(22000);
+  const track=(number,type,codec,...extra)=>element('ae',
+    element('d7',Buffer.from([number])),element('83',Buffer.from([type])),element('86',codec),...extra);
+  await fs.writeFile(video,Buffer.concat([
+    element('1a45dfa3',element('4282','matroska')),
+    element('18538067',
+      element('1549a966',element('4489',duration)),
+      element('1654ae6b',track(1,1,'V_MPEG4/ISO/AVC'),track(2,17,'S_TEXT/ASS',
+        element('22b59c','zho'),element('536e','中文'))),
+      element('1941a469',element('61a7',element('466e','font.ttf'),element('465c',Buffer.alloc(3*1024*1024)),
+        element('4660','application/x-truetype-font'))),
+      element('1f43b675'))
+  ]));
+  const index=new SubtitleIndex({directory,resolveTool:async()=>{throw Error('unexpected probe');}});
+  await index.scan(work);
+  const file=index.details(work).files[0];
+  assert.equal(file.state,'checked');
+  assert.equal(file.durationSeconds,22);
+  assert.deepEqual(file.internal,[{streamIndex:1,subtitleIndex:0,codec:'ass',language:'zho',title:'中文'}]);
+  assert.deepEqual(file.attachments,[{streamIndex:2,attachmentIndex:0,codec:'ttf',filename:'font.ttf',mime:'application/x-truetype-font'}]);
+});
+
+
+test('subtitle status copy distinguishes unscanned, no Chinese subtitles and failures',async t=>{
+ const {index,work,video}=await fixture(t);assert.equal(index.details(work).files[0].label,'尚未检测');assert.equal(summaryLabel(index.details(work).summary),'尚未检测');
+ await index.scan(work);assert.equal(index.details(work).files[0].label,'未发现中文字幕 · 硬字幕待确认');assert.equal(summaryLabel(index.details(work).summary),'未发现中文字幕 · 硬字幕待确认');
+ const row=index.index.get(require('../js/rename-binding-core.cjs').normalized(video));row.state='error';assert.equal(summaryLabel(index.details(work).summary),'字幕检测失败');row.state='unavailable';assert.equal(summaryLabel(index.details(work).summary),'文件离线 / 无法访问');
+});

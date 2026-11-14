@@ -26,8 +26,9 @@ function formatSize(value) {
   if(bytes<2**20)return Math.round(bytes/1024)+' KiB';
   return bytes>=2**30?(bytes/2**30).toFixed(1)+' GiB':Math.round(bytes/2**20)+' MiB';
 }
-function create({ipc,node,button,shell,notice,setHeader,container,downloadSettings}) {
+function create({ipc,node,button,shell,notice,setHeader,container,downloadSettings,openSettings}) {
   const preview=require('./torrent-preview.cjs').createFilePreview({ipc,node,button,formatSize});
+  const drive=require('./drive115-ui.cjs').createDrive115UI({ipc,node,button,notice,openSettings});
   let saved;
   try {
     saved=JSON.parse(localStorage.getItem('resource-sources'));
@@ -44,7 +45,7 @@ function create({ipc,node,button,shell,notice,setHeader,container,downloadSettin
   let seaError='',seaScheduled=false;
   let query='', submitted='', generation=0, choices=[], enabled=false, panel, status, results, input, submit;
   let batches=new Map(), states=new Map();
-  let currentPage=1, pageStarts=[0], orderLocked=false, nextRank=0, paging=false, paginationVersion=0;
+  let currentPage=1, pageStarts=[0], orderLocked=false, nextRank=0, paging=false, paginationVersion=0, filterNotice='';
   const positions=new Map();
   let prefetching=null;
   const cursors=new Map();
@@ -54,7 +55,7 @@ function create({ipc,node,button,shell,notice,setHeader,container,downloadSettin
   function isLoading(source){return ['loading','prefetching'].includes(states.get(source));}
   function updateButton(){submit.disabled=!input.value.trim()||!readySources().length;}
   function resetPagination(){
-    paginationVersion++;currentPage=1;pageStarts=[0];orderLocked=false;nextRank=0;paging=false;prefetching=null;positions.clear();
+    paginationVersion++;currentPage=1;pageStarts=[0];orderLocked=false;nextRank=0;paging=false;prefetching=null;filterNotice='';positions.clear();
   }
   function filtering(){return highlightedOnly||seaOnly;}
   function seaMatch(group){
@@ -189,6 +190,32 @@ function create({ipc,node,button,shell,notice,setHeader,container,downloadSettin
     const end=pageStarts[currentPage]??Math.min(pageStarts[currentPage-1]+50,list.length);
     freezePage(end);pageStarts[currentPage]=end;
     if(end<list.length){showPage(currentPage+1);return;}
+    if(filtering()){
+      const targets=readySources().filter(source=>cursors.has(source)&&states.get(source)==='ok');
+      if(!targets.length){drawResults();return;}
+      const beforeMatches=list.length;
+      const beforeFetched=readySources().reduce((count,source)=>count+(batches.get(source)?.length||0),0);
+      paging=true;filterNotice='';drawResults();
+      try{
+        await Promise.all(targets.map(source=>run(source,token,true)));
+      }finally{
+        if(token===generation&&version===paginationVersion){
+          paging=false;
+          const after=resultGroups();
+          if(after.length>beforeMatches){
+            if(end===pageStarts[currentPage-1]){
+              pageStarts[currentPage]=Math.min(end+50,after.length);
+              freezePage(pageStarts[currentPage]);drawResults();
+            }else showPage(currentPage+1);
+          }else{
+            const checked=readySources().reduce((count,source)=>count+(batches.get(source)?.length||0),0)-beforeFetched;
+            if(!(seaOnly&&seaPending.size))filterNotice=checked>0?'本轮检查 '+checked+' 条，未找到匹配结果':'没有获取到新的结果';
+            drawResults();
+          }
+        }
+      }
+      return;
+    }
     paging=true;drawResults();
     try{
       await prefetch();
@@ -234,6 +261,7 @@ function create({ipc,node,button,shell,notice,setHeader,container,downloadSettin
       }
     }
     if(sources.some(source=>states.get(source)==='prefetching'))status.append(node('span','','后台预取中…'));
+    if(filterNotice)status.append(node('span','',filterNotice));
     for(const group of list.slice(start,end)){
       const row=group.find(matches)||group[0], entry=node('article','resource-row'), body=node('div','resource-info');
       const title=node('button','resource-title preview-link',row.title);
@@ -273,7 +301,7 @@ function create({ipc,node,button,shell,notice,setHeader,container,downloadSettin
       count.title=seed?names[seed.source]:'来源未提供做种数';meta.append(count);
       body.append(meta);
       const actions=node('div','resource-actions');
-      for(const [intent,label] of [['open','用 qBittorrent 打开'],['copy','复制磁链']]){
+      for(const [intent,label] of [['copy','复制磁链'],['open','用 qBittorrent 打开']]){
         const hit=intent==='open'?(group.find(r=>r.torrent)||row):(group.find(r=>r.magnet)||group.find(r=>r.hash)||row);
         const control=button(label,async()=>{
           const token=generation;busy.add(hit.page);drawResults();
@@ -288,28 +316,26 @@ function create({ipc,node,button,shell,notice,setHeader,container,downloadSettin
         },'button quiet small');
         control.disabled=group.some(r=>busy.has(r.page));actions.append(control);
       }
+      const driveRow=group.find(hit=>hit.torrent)||group.find(hit=>hit.magnet)||row;
+      const cloud=button('用 115 下载',()=>drive.open(panel,{row:driveRow}),'button quiet small');
+      actions.append(cloud);
+      actions.append(button('用 PikPak 下载',()=>drive.open(panel,{row:driveRow,provider:'pikpak'}),'button quiet small'));
       entry.append(body,actions);results.append(entry);
     }
-    if(list.length){
-      const loading=paging||sources.some(isLoading);
-      const more=!filtering()&&sources.some(source=>cursors.has(source)&&states.get(source)==='ok');
+    if(!list.length && filtering())results.append(node('p','resource-list-end',seaOnly&&seaPending.size?
+      '正在核对 SeaDex 推荐版本…':'已获取的结果中没有匹配项，可调整筛选条件。'));
+    const fetchable=sources.some(source=>cursors.has(source)&&states.get(source)==='ok');
+    if(list.length||(filtering()&&(fetchable||paging))){
+      const loading=paging||sources.some(isLoading)||(seaOnly&&Boolean(seaPending.size));
+      const more=filtering()?fetchable:sources.some(source=>cursors.has(source)&&states.get(source)==='ok');
       results.append(pagination({node,button,page:currentPage,pages:pageCount(list),onChange:goToPage,
         className:'resource-pagination',label:'资源结果分页',busy:paging,hasMore:more||Boolean(prefetching),
-        draft:jumpDraft,contextKey:paginationVersion,
+        summary:'本页 '+Math.max(0,end-start)+' 条',draft:jumpDraft,contextKey:paginationVersion,
         nextDisabled:(end>=list.length&&loading&&!prefetching)||(end>=list.length&&!more&&!prefetching)}));
       if(end>=list.length && sources.every(source=>!cursors.has(source)&&['ok','empty'].includes(states.get(source)))){
         const endLabel=node('p','resource-list-end','没有更多结果了');
         endLabel.setAttribute('role','status');results.append(endLabel);
       }
-    }
-    if(!list.length && filtering())results.append(node('p','resource-list-end',seaOnly&&seaPending.size?
-      '正在核对 SeaDex 推荐版本…':'已获取的结果中没有匹配项，可调整筛选条件。'));
-    if(filtering()&&sources.some(source=>cursors.has(source))){
-      const more=button('加载更多结果继续筛选',async()=>{
-        await Promise.all(readySources().filter(source=>cursors.has(source)&&states.get(source)==='ok').map(source=>run(source,generation,true)));
-      },'button quiet small');
-      more.disabled=sources.some(isLoading)||!sources.some(source=>cursors.has(source)&&states.get(source)==='ok');
-      results.append(more);
     }
     void prefetch();
   }
@@ -429,20 +455,22 @@ function create({ipc,node,button,shell,notice,setHeader,container,downloadSettin
     panel.append(form,chips,filters,editor,status,results);sync();input.focus();
     ipc.invoke('resources:settings').then(pref=>{enabled=pref.enabled;if(chips.isConnected)sync();}).catch(e=>notice(e.message));
   }
-  function settings(content){
+  function settings(content,settingsSession){
+    const group=node('div','settings-stack');content.appendChild(group);
     const card=node('section','settings-card'),row=node('label','settings-row'),toggle=node('input','appearance-toggle');
     toggle.type='checkbox';toggle.disabled=true;
-    row.append(node('span','','启用 EXT · 启动时预热'),toggle);
-    const folder=node('p');card.append(node('h3','','资源搜索'),row,folder);content.append(card);
+    row.append(node('span','','启动时预热扩展搜索'),toggle);
+    const folder=node('p','settings-path');card.append(node('h3','','资源搜索'),node('p','settings-description','配置扩展搜索和下载服务。'),row,folder);group.append(card);
     ipc.invoke('resources:settings').then(pref=>{
-      if(pref.webui && card.isConnected)downloadSettings(content,pref.webui);
+      if(card.isConnected){
+        if(pref.webui)downloadSettings(group,pref.webui,settingsSession);
+        void drive.settings(group,settingsSession);
+      }
       enabled=pref.enabled;toggle.checked=enabled;toggle.disabled=false;folder.textContent='种子保存目录：'+pref.folder;
+      let saved=enabled;
+      const change=settingsSession?.register('resource-search',async()=>{await ipc.invoke('resources:enable',toggle.checked);enabled=toggle.checked;saved=enabled;});
+      toggle.onchange=()=>change?.setDirty(toggle.checked!==saved);
     }).catch(()=>{folder.textContent='无法读取搜索设置';});
-    toggle.onchange=async()=>{
-      toggle.disabled=true;
-      try{await ipc.invoke('resources:enable',toggle.checked);enabled=toggle.checked;}
-      catch(e){toggle.checked=enabled;notice(e.message);}finally{toggle.disabled=false;}
-    };
   }
   return {render,preset,settings,clearNames,focus:()=>input?.focus()};
 }

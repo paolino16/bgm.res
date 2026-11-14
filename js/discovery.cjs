@@ -1,4 +1,5 @@
 'use strict';
+const {rankCache,rankDay,defaultRank}=require('./discovery-rank-cache.cjs');
 
 const PAGE_SIZE = 24;
 const SCAN_SIZE = 50;
@@ -17,15 +18,50 @@ function subject(row) {
     score:row.rating?.score ?? row.score, rank:row.rating?.rank ?? row.rank, episodes:row.eps || 0};
 }
 
-function service({network,store,safeStorage,snapshotStore=store}) {
+function service({network,store,safeStorage,snapshotStore=store,now=Date.now}) {
   const key='bangumiAccount';
   let revision=0,verifiedAt=0;
   const account=()=>store.get(key);
   const memory=new Map(),pending=new Map(),rankHeads=new Map();
-  let generation=0,verifying;
-  function invalidate(){
+  let generation=0,verifying,ranking,forceRank=false;
+  function resetCaches({keepRanking=false}={}){
     generation++;memory.clear();pending.clear();rankHeads.clear();
-    snapshotStore.delete('discoverySnapshots.rank');snapshotStore.delete('discoverySnapshots.rankScan');snapshotStore.delete('discoverySnapshots.collections');
+    if(!keepRanking){ranking=null;forceRank=false;}
+    snapshotStore.delete('discoverySnapshots.collections');
+  }
+  function invalidate({rank=true}={}){
+    resetCaches({keepRanking:!rank});
+    if(rank)forceRank=true;
+  }
+  function dailyRanking(){
+    if(ranking?.day===rankDay(now()))return ranking;
+    const user=account()?.username||'',current=revision;
+    const key='discoverySnapshots.dailyRank.'+(user?'account':'guest');
+    function load(){
+      try{
+        const saved=snapshotStore.get(key);
+        if(saved?.user!==user)return null;
+        const value=user?JSON.parse(safeStorage.decryptString(Buffer.from(saved.sealed,'base64'))):saved.value;
+        if(typeof value?.day==='string'&&Number.isSafeInteger(value.total)&&value.total>=0&&
+            Array.isArray(value.rows)&&value.rows.length<=value.total&&value.rows.every(row=>row?.id)&&
+            Number.isSafeInteger(value.step)&&(value.step>0||value.total===0))return {...value,rows:[...value.rows]};
+      }catch{/* A damaged or unavailable snapshot can be rebuilt. */}
+      return null;
+    }
+    function save(value){
+      try{
+        snapshotStore.set(key,user?{user,sealed:safeStorage.encryptString(JSON.stringify(value)).toString('base64')}:
+          {user,value:{...value,rows:[...value.rows]}});
+      }catch{/* Keep using the in-memory ranking. */}
+    }
+    const cache=rankCache({readPage:offset=>readPage({revision:current,offset,sort:'rank',scan:true}),
+      load,save,now,valid:()=>revision===current&&ranking===cache,force:forceRank});
+    ranking=cache;
+    forceRank=false;
+    return ranking;
+  }
+  function warmRank(q){
+    if(q?.revision===revision&&!account()?.expired)return dailyRanking().warm();
   }
   function snapshot(kind){
     const user=account()?.username||'';
@@ -93,7 +129,7 @@ function service({network,store,safeStorage,snapshotStore=store}) {
     return {data:batch,total};
   }
   function expire(saved){
-    revision++;invalidate();store.set(key,{...saved,expired:true});
+    revision++;resetCaches();store.set(key,{...saved,expired:true});
     return status();
   }
   async function verify(){
@@ -120,11 +156,11 @@ function service({network,store,safeStorage,snapshotStore=store}) {
     try { me=await request('/v0/me',token); }
     catch(e){if(e.status===401)throw Error('bgm_token 无效或已过期');throw e;}
     if(!me.username || current!==revision)throw Error('登录状态已变化，请重试');
-    verifiedAt=Date.now();invalidate();
+    verifiedAt=Date.now();resetCaches();
     store.set(key,{username:me.username,secret:safeStorage.encryptString(token).toString('base64')});
     return status();
   }
-  function logout(){revision++;invalidate();store.delete(key);return status();}
+  function logout(){revision++;resetCaches();store.delete(key);return status();}
   async function page(q){
     if(q.revision!==revision)return {changed:true};
     if(account()?.expired)return {expired:true};
@@ -135,8 +171,7 @@ function service({network,store,safeStorage,snapshotStore=store}) {
       const size=q.scan?SCAN_SIZE:PAGE_SIZE;
       if(rows)return {rows:rows.slice(q.offset,q.offset+size),count:Math.min(size,Math.max(0,rows.length-q.offset)),total:rows.length};
     }
-    if(q.mode!=='collection'&&!q.offset&&!q.query&&!q.cat&&!q.year&&!q.month&&(!q.sort||q.sort==='rank')&&!Object.values(q.facets||{}).some(Boolean))
-      return cached(q.scan?'rankScan':'rank',()=>readPage(q));
+    if(defaultRank(q))return dailyRanking().page(q.offset,q.scan?SCAN_SIZE:PAGE_SIZE);
     return readPage(q);
   }
   async function readPage(q) {
@@ -250,15 +285,16 @@ function service({network,store,safeStorage,snapshotStore=store}) {
       throw e;
     }
   }
-  function verifiedStatus(){
+  function verifiedStatus(options){
+    if(options?.local)return status();
     if(verifying?.revision===revision)return verifying.task;
     const ticket={revision,task:verify().finally(()=>{if(verifying===ticket)verifying=null;})};
     verifying=ticket;return ticket.task;
   }
-  return {login,logout,status:verifiedStatus,page,titles,collectionIds,invalidate};
+  return {login,logout,status:verifiedStatus,page,titles,collectionIds,invalidate,warmRank};
 }
 function register({ipcMain,network,sysdata,safeStorage,snapshotStore}){
   const api=service({network,store:sysdata,safeStorage,snapshotStore});
-  for(const method of ['status','login','logout','page','titles','collectionIds','invalidate'])ipcMain.handle('discovery:'+method,(_,arg)=>api[method](arg));
+  for(const method of ['status','login','logout','page','titles','collectionIds','invalidate','warmRank'])ipcMain.handle('discovery:'+method,(_,arg)=>api[method](arg));
 }
-module.exports={register,service,PAGE_SIZE,COLLECTIONS,CATEGORIES,FACETS,TAG_SORTS};
+module.exports={register,service,PAGE_SIZE,SCAN_SIZE,COLLECTIONS,CATEGORIES,FACETS,TAG_SORTS};

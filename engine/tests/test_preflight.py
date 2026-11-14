@@ -42,6 +42,18 @@ class PreflightTests(unittest.TestCase):
             self.assertIn(str(path), report)
         self.assertFalse(self.target.parent.exists())
 
+    def test_single_file_plan_only_checks_its_video_in_the_download_manifest(self):
+        context = {'source_files': [str(self.a), str(self.b)]}
+        with patch.object(trans, 'RECORD_PATH', self.root), \
+             patch.object(trans.cm, 'get_config', return_value='复制'):
+            worker = trans.Trans({self.a: self.target}, 'single', self.a, plan_context=context)
+            self.assertEqual(worker.preflight(set()), [])
+
+            worker = trans.Trans({self.a: self.target}, 'batch', self.root, plan_context=context)
+            issues = worker.preflight(set())
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0]['sources'], [str(self.b)])
+
     def test_occupied_target_missing_source_and_parent_file_all_reported(self):
         self.target.parent.mkdir()
         self.target.touch()
@@ -76,6 +88,18 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(worker.preflight(set()), [])
         self.assertEqual(inspect_plan({self.b: self.target}, {self.target}, '复制'), [])
 
+    def test_new_task_takes_over_same_source_and_reusable_output(self):
+        with patch.object(trans, 'RECORD_PATH', self.root), \
+             patch.object(trans.cm, 'get_config', return_value='链接'):
+            for task_id in ('first', 'second'):
+                worker = trans.Trans({self.a: self.target}, task_id, self.a, save_plan=False)
+                self.assertIsNone(worker.trans_file())
+                record = json.loads((self.root / f'{task_id}.json').read_text(encoding='utf-8'))
+                self.assertEqual(record['entries'][str(self.a)]['target'], str(self.target))
+        self.assertTrue(os.path.samefile(self.a, self.target))
+        first = json.loads((self.root / 'first.json').read_text(encoding='utf-8'))
+        self.assertEqual(first['entries'], {})
+
     def test_failed_preflight_does_not_cleanup_write_or_transfer(self):
         record = self.root / 'task.json'
         old = self.root / 'old.mkv'
@@ -101,6 +125,45 @@ class PreflightTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual(self.target.read_bytes(), self.a.read_bytes())
         self.assertEqual(json.loads((self.root / 'task.json').read_text())['status'], 'completed')
+
+    def test_locked_old_mirror_keeps_record_and_plan_then_retry_succeeds(self):
+        from src.rename import plan_resolution
+        record = self.root / 'task.json'
+        old_target = self.root / 'old-target.mkv'
+        old_mirror = self.root / 'old-mirror.mkv'
+        old_target.write_bytes(b'old')
+        old_mirror.write_bytes(b'old')
+        payload = {'status': 'completed', 'entries': {
+            str(self.a): {'target': str(old_target), 'mirror': str(old_mirror)}}}
+        record.write_text(json.dumps(payload), encoding='utf-8')
+        original = record.read_bytes()
+        replace = Path.replace
+
+        def locked_replace(path, *args, **kwargs):
+            if path == old_mirror:
+                raise PermissionError('file is in use: ' + str(path))
+            return replace(path, *args, **kwargs)
+
+        with patch.object(trans, 'RECORD_PATH', self.root), \
+             patch.object(trans.cm, 'get_config', return_value='复制'):
+            worker = trans.Trans({self.a: self.target}, 'task', self.a)
+            with patch.object(Path, 'replace', locked_replace), \
+                 patch.object(trans.shutil, 'copy') as copy, \
+                 patch.object(plan_resolution, 'invalidate_plan') as invalidate:
+                result = worker.trans_file()
+            self.assertIn('替换未完成', result)
+            self.assertIn(str(old_mirror), result)
+            self.assertIn('旧记录和旧输出已保留', result)
+            copy.assert_not_called()
+            invalidate.assert_not_called()
+            self.assertEqual(record.read_bytes(), original)
+            self.assertTrue(old_mirror.exists())
+            self.assertTrue(old_target.exists())
+            self.assertFalse(self.target.exists())
+            self.assertIsNone(worker.trans_file())
+        self.assertFalse(old_mirror.exists())
+        self.assertEqual(self.target.read_bytes(), self.a.read_bytes())
+        self.assertEqual(json.loads(record.read_bytes())['status'], 'completed')
 
     def test_retry_recognition_failure_keeps_existing_outputs(self):
         self.target.parent.mkdir()

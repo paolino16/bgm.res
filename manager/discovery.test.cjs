@@ -65,7 +65,25 @@ test('预取与点击共用请求，过滤后翻页不重扫前页',async()=>{
   await load(1,()=>true);assert.equal(checks,120);
 });
 
-test('筛选使用50条批次，首页快照与普通浏览隔离',async()=>{
+test('普通翻页和本地筛选共享原始批次，跨批次后仍按24条展示',async()=>{
+  const calls=[];
+  const read=pageSource(async offset=>{
+    calls.push(offset);
+    const count=Math.min(50,100-offset);
+    return {count,total:100,rows:Array.from({length:count},(_,i)=>offset+i)};
+  });
+  const browse=resultPages(read);
+  assert.deepEqual((await browse(2,()=>true)).rows,Array.from({length:24},(_,i)=>24+i));
+  assert.deepEqual(calls,[24]);
+  await browse(1,()=>true);
+  assert.deepEqual((await browse(2,()=>true)).rows,Array.from({length:24},(_,i)=>24+i));
+  const missing=resultPages(read,id=>id>=49);
+  assert.deepEqual((await missing(1,()=>true)).rows,Array.from({length:24},(_,i)=>49+i));
+  assert.deepEqual((await browse(3,()=>true)).rows,Array.from({length:24},(_,i)=>48+i));
+  assert.deepEqual(calls,[24,0,50]);
+});
+
+test('普通浏览和本地筛选共享同一个首页快照，手动刷新重新读取',async()=>{
   const {api,set,requests}=setup();
   set(req=>{
     const url=new URL(req.url),size=Number(url.searchParams.get('limit'));
@@ -73,10 +91,94 @@ test('筛选使用50条批次，首页快照与普通浏览隔离',async()=>{
   });
   assert.equal((await api.page({revision:0,offset:0})).count,24);
   assert.equal((await api.page({revision:0,offset:0,scan:true})).count,50);
-  await api.page({revision:0,offset:0,scan:true});assert.equal(requests.length,2);
-  api.invalidate();await api.page({revision:0,offset:0,scan:true});assert.equal(requests.length,3);
+  await api.page({revision:0,offset:0,scan:true});assert.equal(requests.length,1);
+  api.invalidate();await api.page({revision:0,offset:0,scan:true});assert.equal(requests.length,2);
   await api.page({revision:0,offset:50,scan:true,sort:'date',facets:{地区:'日本'}});
   assert.equal(new URL(requests.at(-1).url).searchParams.get('limit'),'50');
+});
+
+test('默认榜单后台补齐 1500 条，同一天重启复用，跨天更新，超出范围才请求',async()=>{
+  let time=+new Date(2026,10,12,23,59);
+  const {api,reopen,requests,set}=setup(()=>time);
+  const q={revision:0,offset:0,scan:true};
+  let base=0;
+  set(req=>{
+    const url=new URL(req.url),offset=Number(url.searchParams.get('offset'));
+    const limit=Number(url.searchParams.get('limit'));
+    return {status:200,body:JSON.stringify({total:1700,data:Array.from({length:limit},(_,i)=>({id:base+offset+i+1}))})};
+  });
+  const warming=api.warmRank(q);
+  assert.equal((await api.page(q)).rows[0].id,1);
+  await warming;
+  assert.deepEqual(requests.map(req=>Number(new URL(req.url).searchParams.get('offset'))),
+    Array.from({length:30},(_,i)=>i*50));
+  const restarted=reopen();
+  await restarted.warmRank(q);
+  restarted.invalidate({rank:false});
+  assert.deepEqual((await restarted.page({...q,offset:1488})).rows.map(row=>row.id),
+    Array.from({length:12},(_,i)=>1489+i));
+  assert.equal(requests.length,30);
+  assert.equal((await restarted.page({...q,offset:1500})).rows[0].id,1501);
+  assert.equal(requests.length,31);
+  for(const filters of [{sort:'date'},{year:'2025'},{month:'1'},{cat:'1'},{facets:{地区:'日本'}},{query:'攻壳',searchBy:'tag'}]){
+    const before=requests.length;
+    await restarted.page({...q,...filters});
+    assert.ok(requests.length>before);
+  }
+  time+=2*60*1000;base=2000;
+  const before=requests.length;
+  assert.equal((await restarted.page(q)).rows[0].id,1);
+  assert.equal(requests.length,before);
+  const refresh=restarted.warmRank(q);
+  assert.equal((await restarted.page({...q,offset:1450})).rows[0].id,1451);
+  assert.equal((await reopen().page(q)).rows[0].id,1);
+  assert.equal(await refresh,true);
+  assert.equal((await restarted.page(q)).rows[0].id,2001);
+  assert.equal((await reopen().page({...q,offset:1450})).rows[0].id,3451);
+});
+
+test('跨天离线时读取上一份榜单，恢复后更新并保存新快照',async()=>{
+  let time=+new Date(2026,10,12,23,59);
+  const {api,reopen,set,requests}=setup(()=>time);
+  const q={revision:0,offset:0,scan:true};
+  await api.warmRank(q);
+  time+=2*60*1000;
+  set(()=>{throw Error('offline');});
+  assert.equal((await api.page(q)).rows[0].id,326);
+  await api.warmRank(q);
+  const stale=await api.page(q);
+  assert.equal(stale.rows[0].id,326);
+  assert.ok(stale.retryAt>time);
+  assert.deepEqual(await api.page(q),stale);
+  assert.equal(requests.length,2);
+  time=stale.retryAt;
+  set(()=>({status:200,body:'{"total":1,"data":[{"id":42}]}'}));
+  await api.warmRank(q);
+  assert.equal((await reopen().page(q)).rows[0].id,42);
+});
+
+test('游客和各账号隔离缓存，登录榜单只加密持久化',async()=>{
+  const {api,reopen,set,store,requests}=setup();
+  const q={revision:0,offset:0};
+  assert.equal((await api.page(q)).rows[0].id,326);
+  set(req=>req.url.endsWith('/v0/me')?{status:200,body:'{"username":"first"}'}:
+    {status:200,body:'{"total":1,"data":[{"id":654,"name":"private rank entry"}]}'});
+  const first=await api.login('token');
+  assert.equal((await api.page({...q,revision:first.revision})).rows[0].id,654);
+  const saved=store.get('discoverySnapshots.dailyRank.account');
+  assert.equal(saved.value,undefined);
+  assert.equal(typeof saved.sealed,'string');
+  const count=requests.length;
+  const restarted=reopen();
+  assert.equal((await restarted.status({local:true})).username,'first');
+  assert.equal((await restarted.page(q)).rows[0].id,654);
+  assert.equal(requests.length,count);
+  const guest=restarted.logout();
+  assert.equal((await restarted.page({...q,revision:guest.revision})).rows[0].id,326);
+  set(req=>req.url.endsWith('/v0/me')?{status:200,body:'{"username":"second"}'}:
+    {status:200,body:'{"total":1,"data":[{"id":987}]}'});
+  const second=await restarted.login('other-token');
+  assert.equal((await restarted.page({...q,revision:second.revision})).rows[0].id,987);
 });
 
 test('有限并发扫描按原顺序合并，不重复请求或重扫已筛选批次',async()=>{
@@ -150,13 +252,13 @@ test('未收藏索引分页读取当前账号全部状态，拒绝不完整结�
   set(()=>({status:200,body:'{"total":3,"limit":2,"data":[]}'}));
   await assert.rejects(api.collectionIds(session),/刷新/);
 });
-function setup(){
+function setup(now){
   const store=new Map(),requests=[];
   let handle=()=>({status:200,body:JSON.stringify({total:1,data:[{id:326,name:'SAC',rating:{rank:1,score:9.2}}]})});
   const network={raw:q=>{requests.push(q);return handle(q);}};
   const safeStorage={encryptString:t=>Buffer.from('sealed-'+t),decryptString:b=>b.toString().slice(7)};
-  const api=service({network,store,safeStorage});
-  return {api,requests,store,set:fn=>{handle=fn;}};
+  const reopen=()=>service({network,store,safeStorage,now});
+  return {api:reopen(),reopen,requests,store,set:fn=>{handle=fn;}};
 }
 test('游客榜单使用官方分页和筛选，收藏要求登录',async()=>{
   const {api,requests}=setup(),q={revision:0,offset:24,year:'2004',month:'1',cat:'1',sort:'date'};

@@ -2,7 +2,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock
-from src.rename.subject_discovery import discover_ambiguous, sequel_candidates
+from src.rename.subject_discovery import (discover_ambiguous, related_candidates_for_subjects,
+                                          sequel_candidates)
 
 
 def catalog(start, end):
@@ -44,3 +45,20 @@ class SequelDiscoveryTests(unittest.TestCase):
             discover_ambiguous(Path(folder), search)
             search.get_bangumi_all_episodes.assert_not_called()
             search.get_bangumi_relations.assert_not_called()
+
+    def test_multi_subject_pack_keeps_oad_suggestions_from_each_parent(self):
+        rows = [
+            {'source': 'Haikyuu!! [OAD].mkv', 'category': 'unresolved'},
+            {'source': 'Haikyuu!! 2nd Season [OAD].mkv', 'category': 'unresolved'},
+        ]
+        first = [
+            {'id': 10, 'type': 2, 'relation': '番外篇', 'name': 'First OAD'},
+            {'id': 1, 'type': 2, 'relation': '前传', 'name': 'Already selected'},
+        ]
+        second = [{'id': 20, 'type': 2, 'relation': '番外篇', 'name': 'Second OAD'}]
+        parents = [{'name': 'First season', 'relations': first},
+                   {'name': 'Second season', 'relations': second}]
+        suggestions = related_candidates_for_subjects(rows, parents, selected=['1', '2'])
+        self.assertEqual([item['id'] for item in suggestions], [10, 20])
+        self.assertIn('First season', suggestions[0]['suggestion_reason'])
+        self.assertIn('Second season', suggestions[1]['suggestion_reason'])

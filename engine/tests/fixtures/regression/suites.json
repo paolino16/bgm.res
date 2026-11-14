@@ -1,0 +1,133 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "title-fixtures",
+      "suite": "recognition",
+      "cwd": "engine",
+      "command": [
+        "{python}",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-p",
+        "test_regression_fixtures.py"
+      ]
+    },
+    {
+      "id": "historical-identity",
+      "suite": "recognition",
+      "cwd": "engine",
+      "command": [
+        "{python}",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-p",
+        "test_historical_identity.py"
+      ]
+    },
+    {
+      "id": "release-groups",
+      "suite": "recognition",
+      "cwd": "engine",
+      "command": [
+        "{python}",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-p",
+        "test_release_group.py"
+      ]
+    },
+    {
+      "id": "subtitle-reuse",
+      "suite": "subtitles",
+      "cwd": "engine",
+      "command": [
+        "{python}",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-p",
+        "test_subtitle_reuse.py"
+      ]
+    },
+    {
+      "id": "subtitle-management",
+      "suite": "subtitles",
+      "cwd": "engine",
+      "command": [
+        "{python}",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-p",
+        "test_subtitle_manage.py"
+      ]
+    },
+    {
+      "id": "subtitle-ui-state",
+      "suite": "subtitles",
+      "cwd": ".",
+      "command": [
+        "node",
+        "--test",
+        "manager/subtitle-index.test.cjs",
+        "manager/subtitle-panel.test.cjs"
+      ]
+    },
+    {
+      "id": "video-versions",
+      "suite": "desktop",
+      "cwd": ".",
+      "command": [
+        "node",
+        "--test",
+        "manager/media-catalog.test.cjs",
+        "manager/desktop-actions.test.cjs",
+        "manager/episode-playlist.test.cjs"
+      ]
+    },
+    {
+      "id": "regression-lifecycle",
+      "suite": "harness",
+      "cwd": ".",
+      "command": [
+        "{python}",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "manager",
+        "-p",
+        "test_regression_runner.py"
+      ]
+    },
+    {
+      "id": "atomic-file-write",
+      "suite": "harness",
+      "cwd": "engine",
+      "command": [
+        "{python}",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-p",
+        "test_atomic_write.py"
+      ]
+    }
+  ]
+}

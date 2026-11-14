@@ -3,8 +3,9 @@ const {setPlanLocked,runPlanAI}=require('../js/plan-background.cjs');
 function deferred(){let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};}
 test('AI waits in background, blocks duplicate submission, and does not navigate back after user leaves',async()=>{
  const wait=deferred(),pending=new Map(),task={uuid:'one',name:'Show'},notices=[];let current=true,applied=0,syncs=0;
- const options={pending,task,request:()=>wait.promise,isCurrent:()=>current,apply:()=>applied++,notify:message=>notices.push(message),sync:()=>syncs++};
+ const options={pending,task,request:run=>{run.jobId='job';return wait.promise;},isCurrent:()=>current,apply:()=>applied++,notify:message=>notices.push(message),sync:()=>syncs++};
  const running=runPlanAI(options);assert.equal(pending.has('one'),true);assert.match(notices[0],/后台/);
+ assert.equal(pending.get('one').jobId,'job');
  await assert.rejects(runPlanAI(options),/重复提交/);current=false;wait.resolve({revision:'new'});await running;
  assert.equal(applied,0);assert.equal(pending.size,0);assert.equal(syncs,2);assert.match(notices.at(-1),/重新打开/);
 });

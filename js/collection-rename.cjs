@@ -10,7 +10,11 @@ function replacePaths(value,mapping){
 }
 async function exists(file){try{await fs.lstat(file);return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}}
 async function atomic(file,text){const tmp=file+'.collection-'+crypto.randomUUID()+'.tmp';try{await fs.writeFile(tmp,text);await fs.rename(tmp,file);}finally{await fs.unlink(tmp).catch(()=>{});}}
-async function renameCollection({work,file,episodeIds,dataDir,persist}){
+async function renameCollection({work,file,episodeIds,episodes,dataDir,persist}){
+  if(!Array.isArray(episodeIds)||episodeIds.length<2||new Set(episodeIds.map(String)).size!==episodeIds.length)throw Error('合集请选择至少两个不同章节');
+  const selected=episodeIds.map(id=>episodes?.find(ep=>String(ep.id)===String(id)));
+  if(selected.some(ep=>!ep))throw Error('合集缺少完整章节目录，无法确定 EP 范围');
+  const range=require('./collection-name.cjs').collectionRange(selected);
   const registered=require('./file-operations.cjs').select(work,[file],false)[0];
   const task=String(registered.taskId||'').replace(/\.json$/,'');
   if(!/^[\w-]+$/.test(task))throw Error('文件缺少整理任务记录，无法同步重命名');
@@ -19,10 +23,11 @@ async function renameCollection({work,file,episodeIds,dataDir,persist}){
   if(!entry)throw Error('整理记录中的文件路径已变化，请刷新后重试');
   const taskData=JSON.parse(await fs.readFile(path.join(dataDir,'task',task+'.json'),'utf8'));
   const suffix=path.extname(file),stem=path.basename(file,suffix);
-  const group=String(taskData.subtitle_group||registered.subtitleGroup||stem.match(/ \[([^\]]+)\]$/)?.[1]||'').trim().replace(/[<>:"/\\|?*\x00-\x1f]/g,'_');
-  const title=String(work.Name||'').replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').replace(/[. ]+$/,'').trim();
+  const {sanitize}=require('./collection-name.cjs');
+  const group=String(taskData.subtitle_group||registered.subtitleGroup||stem.match(/ \[([^\]]+)\]$/)?.[1]||'').trim();
+  const title=work.Name?sanitize(work.Name):'';
   if(!title)throw Error('作品名不能为空');
-  const target=path.join(path.dirname(file),title+(group?' ['+group+']':'')+suffix);
+  const target=path.join(path.dirname(file),title+' '+range+(group?' ['+sanitize(group)+']':'')+suffix);
   const mapping=new Map(),moves=[],seen=new Set();
   const mirror=typeof entry[1]==='object'?entry[1].mirror:null;
   async function add(source,destination,allowMirror=false){

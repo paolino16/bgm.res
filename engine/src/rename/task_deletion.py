@@ -1,16 +1,14 @@
-"""Review exact recorded outputs before recycling; archive task metadata."""
+"""Review exact recorded files before recycling and removing task metadata."""
 import hashlib
 import json
 import os
 import re
 import stat as stat_types
-import uuid
 from pathlib import Path
 
-from .task_schema import atomic_write
 from ..config.config_manager import cm
 from ..utils.path import DATA_PATH
-from ..utils.utils import extract_record_entries, extract_record_targets
+from ..utils.utils import extract_record_entries
 
 
 def identity(path):
@@ -118,6 +116,17 @@ def cleanup_empty_directories(roots, protected_paths=()):
     return removed, errors
 
 
+def recorded_targets(record):
+    """Read path strings without constructing and hashing thousands of Path objects."""
+    for entry in extract_record_entries(record).values():
+        if isinstance(entry, str):
+            yield entry
+        elif isinstance(entry, dict):
+            for key in ('target', 'mirror'):
+                if entry.get(key):
+                    yield entry[key]
+
+
 def preview(task_id, delete_outputs=False, delete_sources=False):
     paths = metadata(task_id)
     if not paths[0].is_file():
@@ -125,28 +134,31 @@ def preview(task_id, delete_outputs=False, delete_sources=False):
     task, record = read(paths[0]), read(paths[1])
     entries = extract_record_entries(record)
     sources = {identity(source) for source in entries}
-    other_targets = set()
-    digest = hashlib.sha256()
-    for file in sorted((DATA_PATH / 'record').glob('*.json')) if delete_outputs or delete_sources else ():
-        raw = file.read_bytes(); digest.update(file.name.encode()); digest.update(raw)
-        if file.stem != task_id:
-            # Fail closed on unreadable history instead of deleting a shared output.
-            other_record = json.loads(raw)
-            other_targets.update(identity(target) for target in extract_record_targets(other_record))
-            other_targets.update(identity(source) for source in extract_record_entries(other_record))
-    if delete_outputs or delete_sources:
-        for file in sorted((DATA_PATH / 'task').glob('*.json')):
-            raw = file.read_bytes(); digest.update(file.name.encode()); digest.update(raw)
-            if file.stem != task_id and (source := json.loads(raw).get('path')):
-                other_targets.add(identity(source))
-    for file in paths:
-        digest.update(str(file).encode()); digest.update(file.read_bytes() if file.exists() else b'')
-    rows = []
-    targets = {identity(target): (target, 'output') for target in extract_record_targets(record)}
+    targets = {identity(target): (Path(target), 'output') for target in recorded_targets(record)}
     if delete_sources:
         for source in entries:
             key = identity(source)
             targets[key] = (Path(source), 'source_output' if key in targets else 'source')
+    # Ownership is indexed; unchanged JSON records are not reread for each dialog.
+    from .record_ownership import OwnershipIndex
+    index = OwnershipIndex(DATA_PATH / 'record')
+    other_targets = set()
+    digest = hashlib.sha256()
+    if targets and (delete_outputs or delete_sources):
+        with index.open() as ownership:
+            references = ownership.references(targets, exclude=task_id)
+            claims = {(uid, source) for uid, source, _ in references}
+            other_targets = {path for _, _, path in references}
+            digest.update(ownership.fingerprint(claims).encode())
+    for file in paths:
+        digest.update(str(file).encode()); digest.update(file.read_bytes() if file.exists() else b'')
+    rows = []
+    # One query may contain hundreds of siblings; inspect each parent only once.
+    parent_links = {}
+    def linked_parent(parent):
+        if parent not in parent_links:
+            parent_links[parent] = is_link_directory(parent)
+        return parent_links[parent]
     for target, kind in sorted(targets.values(), key=lambda row: str(row[0])):
         key = identity(target)
         reason, action, signature = '保留输出文件', 'keep', None
@@ -161,9 +173,11 @@ def preview(task_id, delete_outputs=False, delete_sources=False):
                 reason = '相对路径需人工核对，保留'
             elif not delete_sources and (key in sources or task.get('path') and key == identity(task['path'])):
                 reason = '源路径，保留'
-            elif any(identity(parent) in other_targets for parent in (Path(key), *Path(key).parents)):
-                reason = '其他任务共用，保留'
-            elif any(is_link_directory(parent) for parent in target.parents):
+            elif key in other_targets:
+                # Only an exact registered path establishes another task's claim.
+                # A task's source directory can be as broad as an entire library.
+                reason = '其他任务登记了同一文件，保留'
+            elif any(linked_parent(parent) for parent in target.parents):
                 reason = '父目录为链接，需人工核对，保留'
             elif info is None:
                 action, reason = 'missing', '文件已不存在'
@@ -175,12 +189,15 @@ def preview(task_id, delete_outputs=False, delete_sources=False):
                 action, reason = 'trash', '移入回收站'
         rows.append({'path': str(target), 'kind': kind, 'action': action, 'reason': reason, 'signature': signature})
     roots = cleanup_roots(task, read(paths[2]), [Path(row['path']) for row in rows if row['kind'] != 'source' and (row['action'] in {'trash', 'missing'} or row['reason'].startswith('目录保留'))]) if delete_outputs else []
-    candidates = sources | other_targets | ({identity(task['path'])} if task.get('path') else set())
-    # Only intersecting paths can protect directories inside these cleanup boundaries.
+    candidates = sources | ({identity(task['path'])} if task.get('path') else set())
+    if roots:
+        with index.open() as ownership:
+            candidates.update(ownership.protected(roots, task_id))
     root_keys = [identity(root) for root in roots]
-    protected_paths = sorted(value for value in candidates if any(
-        value == root or value.startswith(root.rstrip(os.sep) + os.sep)
-        or root.startswith(value.rstrip(os.sep) + os.sep) for root in root_keys))
+    root_ancestors = {identity(parent) for root in roots for parent in (Path(root), *Path(root).parents)}
+    root_prefixes = tuple(root.rstrip(os.sep) + os.sep for root in root_keys)
+    protected_paths = sorted(value for value in candidates
+                             if value in root_ancestors or value.startswith(root_prefixes))
     digest.update(json.dumps([bool(delete_outputs), bool(delete_sources), rows, list(map(str, roots)), protected_paths], ensure_ascii=False, sort_keys=True).encode())
     return {'id': task_id, 'name': task.get('name') or task_id, 'source': task.get('path'),
             'delete_outputs': bool(delete_outputs), 'delete_sources': bool(delete_sources), 'rows': rows, 'token': digest.hexdigest(),
@@ -263,15 +280,10 @@ def execute(task_id, token, delete_outputs=False, delete_sources=False, *, trash
     if current['token'] != token:
         raise ValueError('记录或文件已变化，请重新预览后删除')
     paths = metadata(task_id)
-    archive = DATA_PATH / 'deleted_tasks' / task_id / uuid.uuid4().hex
-    archive.mkdir(parents=True)
-    journal = {'id': task_id, 'state': 'prepared', 'preview': current, 'recycled': [], 'metadata': [], 'removed_dirs': []}
-    # Snapshot before touching media or removing live records.
-    for file in paths:
-        if file.is_file():
-            backup = archive / file.parent.name / file.name
-            backup.parent.mkdir(parents=True); backup.write_bytes(file.read_bytes())
-    atomic_write(archive / 'deletion.json', journal)
+    # Keep a short-lived in-memory snapshot only for interrupted metadata removal.
+    # Live records stay in place until all selected media has been recycled.
+    snapshots = {file: file.read_bytes() for file in paths if file.is_file()}
+    journal = {'recycled': [], 'metadata': [], 'removed_dirs': []}
     try:
         targets = [Path(row['path']) for row in current['rows'] if row['action'] == 'trash']
         if trash is recycle:
@@ -287,27 +299,20 @@ def execute(task_id, token, delete_outputs=False, delete_sources=False, *, trash
                     # Shell operations may partially succeed before returning an error or cancellation.
                     journal['recycled'].extend(str(target) for target in batch
                                                if not target.exists() and not target.is_symlink())
-                    atomic_write(archive / 'deletion.json', journal)
         else:
             for target in targets:
                 trash(target)
                 journal['recycled'].append(str(target))
-                atomic_write(archive / 'deletion.json', journal)
         if delete_outputs:
             removed, errors = cleanup_empty_directories(current['cleanup_roots'], current['protected_paths'])
             journal.update(removed_dirs=removed, directory_errors=errors)
-            atomic_write(archive / 'deletion.json', journal)
         for file in paths:
             if file.exists():
                 file.unlink(); journal['metadata'].append(str(file))
-        journal['state'] = 'completed'
-        atomic_write(archive / 'deletion.json', journal)
     except Exception as error:
-        journal.update(state='failed', error=str(error))
         # If metadata removal was interrupted, restore it for retry/review.
         for original in journal['metadata']:
-            file = Path(original); file.write_bytes((archive / file.parent.name / file.name).read_bytes())
-        atomic_write(archive / 'deletion.json', journal)
+            file = Path(original); file.write_bytes(snapshots[file])
         raise ValueError(f'删除未完成，任务记录已保留；本次已有 {len(journal["recycled"])} 个文件移入回收站：' + str(error)) from error
-    return {'id': task_id, 'archive': str(archive), 'outputs': len(journal['recycled']), 'dirs': len(journal['removed_dirs']),
+    return {'id': task_id, 'outputs': len(journal['recycled']), 'dirs': len(journal['removed_dirs']),
             'message': f'已删除任务记录，{len(journal["recycled"])} 个关联文件已移入回收站（含 {current["source_count"]} 个原文件），清理 {len(journal["removed_dirs"])} 个空目录；其余文件保留'}

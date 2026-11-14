@@ -16,7 +16,7 @@ function install({document,window}){
     active=false;if(frames.length<2)return;
     const sorted=frames.slice().sort((a,b)=>a-b);
     const images=[...document.querySelectorAll('.content img')].filter(el=>el.complete&&el.naturalWidth);
-    write({kind:'scroll',mode:document.querySelector('.library-grid')?'grid':document.querySelector('.library-list')?'list':'detail',events,frames:frames.length,p95:Math.round(sorted[Math.floor(sorted.length*.95)]),worst:Math.round(sorted.at(-1)),over25:frames.filter(v=>v>25).length,longTasks,shifts,mountedCards:document.querySelectorAll('.work-card').length,mountedRows:document.querySelectorAll('.virtual-poster-row').length,loadedImages:images.length,decodedMB:Math.round(images.reduce((n,img)=>n+img.naturalWidth*img.naturalHeight*4,0)/1048576)});
+    write({kind:'scroll',mode:document.querySelector('.library-grid')?'grid':'detail',events,frames:frames.length,p95:Math.round(sorted[Math.floor(sorted.length*.95)]),worst:Math.round(sorted.at(-1)),over25:frames.filter(v=>v>25).length,longTasks,shifts,mountedCards:document.querySelectorAll('.work-card').length,mountedRows:document.querySelectorAll('.virtual-poster-row').length,loadedImages:images.length,decodedMB:Math.round(images.reduce((n,img)=>n+img.naturalWidth*img.naturalHeight*4,0)/1048576)});
   };
   document.getElementById('content').addEventListener('scroll',()=>{
     last=window.performance.now();events++;

@@ -134,7 +134,7 @@ function create({directory,onReturn}){
     const target=await ready();
     const result=await rawRequest(target,method,route,body);
     if(result.job_id)outstanding.add(result.job_id);
-    if(route.startsWith('jobs/')&&['completed','failed'].includes(result.state))outstanding.delete(result.id);
+    if(route.startsWith('jobs/')&&['completed','failed','cancelled'].includes(result.state))outstanding.delete(result.id);
     return result;
   }
 

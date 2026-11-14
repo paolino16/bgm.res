@@ -23,16 +23,17 @@ test('trash requires confirmation, rejects unrelated paths, preserves surviving 
   for(const file of [first,second,outside])await fs.writeFile(file,'video');
   const group={id:'42',title:'Show',files:[first,second].map(file=>({path:file,type:0,episodeId:'123',number:'1',availability:'available'}))};
   const work=core.mergeWork(group,{},'WorkSaveNo1');work.EPDetails.EP1.Condition='Watched';
-  const handlers=new Map();let response=0,trashCalls=0,dialogs=0,fail=false;
-  const electron={net:{},BrowserWindow:{fromWebContents:()=>null},dialog:{async showMessageBox(options){dialogs++;assert.match(options.detail,/A\.mkv/);return {response};}},shell:{async trashItem(file){trashCalls++;if(fail)throw Error('file locked');await fs.unlink(file);}}};
+  const handlers=new Map();let response=false,trashCalls=0,dialogs=0,fail=false;
+  const electron={net:{},shell:{async trashItem(file){trashCalls++;if(fail)throw Error('file locked');await fs.unlink(file);}}};
+  const appDialog={async choose(_sender,options){dialogs++;assert.match(options.detail,/A\.mkv/);return response;}};
   class DB{loadDatabase(cb){cb();}find(query,cb){cb(null,[{_id:'WorkSaveNo1',data:work}]);}update(query,changes,options,cb){setImmediate(()=>cb(null));}}
   const filename=path.resolve('js/rename-binding-main.cjs'),nativeRequire=createRequire(filename),module={exports:{}};
-  vm.runInNewContext(await fs.readFile(filename,'utf8'),{module,exports:module.exports,require:name=>name==='./cadensview-main.cjs'?{register(){}}:name==='electron'?electron:nativeRequire(name),process:{env:{BGM_RES_DATA_DIR:directory}},__dirname:path.dirname(filename)});
+  vm.runInNewContext(await fs.readFile(filename,'utf8'),{module,exports:module.exports,require:name=>name==='./cadensview-main.cjs'?{register(){}}:name==='./app-dialog-main.cjs'?appDialog:name==='electron'?electron:nativeRequire(name),process:{env:{BGM_RES_DATA_DIR:directory}},__dirname:path.dirname(filename)});
   await module.exports.start({ipcMain:{handle:(name,fn)=>handlers.set(name,fn),on(){}},app:{getPath:()=>directory},sysdata:{set(){}},Datastore:DB});
   const trash=target=>handlers.get('library:trash-file')({sender:{}},{id:'WorkSaveNo1',path:target});
   await assert.rejects(trash(outside),/已登记/);assert.equal(dialogs,0);assert.equal(trashCalls,0);
   assert.equal((await trash(first)).cancelled,true);assert.equal(trashCalls,0);await fs.access(first);
-  response=1;fail=true;await assert.rejects(trash(first),/locked/);await fs.access(first);assert.equal(handlers.get('library:read')().WorkSaveNo1.EPDetails.EP1.Versions.length,2);
+  response=true;fail=true;await assert.rejects(trash(first),/locked/);await fs.access(first);assert.equal(handlers.get('library:read')().WorkSaveNo1.EPDetails.EP1.Versions.length,2);
   fail=false;const result=await trash(first);let updated=result.data.WorkSaveNo1;
   await assert.rejects(fs.access(first));await fs.access(second);await fs.access(outside);
   assert.equal(updated.EPTrueNum,1);assert.equal(updated.EPDetails.EP1.AbsolutePath,second);assert.equal(updated.EPDetails.EP1.Condition,'Watched');assert.equal(updated.EPDetails.EP1.Versions.length,1);

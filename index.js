@@ -1,8 +1,8 @@
 /* Main Progress of Kanban Desktop */
 
 const { app ,BrowserWindow, Menu , Tray, shell, ipcRenderer,ipcMain, nativeTheme} = require('electron')
-const dialog = require('electron').dialog;
 const path = require('path');
+const appDialog=require('./js/app-dialog-main.cjs');
 var packageGet = require("./package.json");
 const { PARAMS, VALUE,  MicaBrowserWindow, IS_WINDOWS_11, WIN10 } = require('mica-electron'); //导入Mica Electron
 require('@electron/remote/main').initialize(); //初始化dialog renderer
@@ -14,16 +14,72 @@ let SysdataOption={
 const hasInstanceLock = app.requestSingleInstanceLock();
 if (!hasInstanceLock) app.quit();
 let mainWindow = null;
+let tray = null;
+let stopDownloads;
+let quitting = false;
+let downloadsStopped = false;
+let reopenAfterQuit = false;
+let pendingCallback = process.argv.find(argument => /^bgmres:/i.test(argument));
+let reopenCallback;
+
+function destroyTray() {
+  tray?.destroy();
+  tray = null;
+}
+
+function sendLoginCallback(win, callback) {
+  try { win.webContents.send('logincode', decodeURI(callback)); }
+  catch (error) { console.warn('Invalid login callback:', error.message); }
+}
+
+app.on('before-quit', event => {
+  if (quitting) {
+    if (!downloadsStopped) event.preventDefault();
+    return;
+  }
+  quitting = true;
+  if (!stopDownloads) {
+    downloadsStopped = true;
+    destroyTray();
+    return;
+  }
+  event.preventDefault();
+  Promise.resolve().then(stopDownloads).catch(error => {
+    console.error('Download shutdown failed:', error.message);
+  }).finally(() => {
+    downloadsStopped = true;
+    destroyTray();
+    app.quit();
+  });
+});
+app.once('will-quit', () => {
+  if (!reopenAfterQuit) return;
+  const args = process.argv.slice(1).filter(argument => !/^bgmres:/i.test(argument));
+  if (reopenCallback) args.push(reopenCallback);
+  app.relaunch({args});
+});
+ipcMain.on('app:relaunch', () => {
+  reopenAfterQuit = true;
+  app.quit();
+});
 app.on('second-instance', (_event, commandLine) => {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const callback = commandLine.find(argument => /^bgmres:/i.test(argument));
+  if (quitting) {
+    reopenAfterQuit = true;
+    if (callback) reopenCallback = callback;
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoadingMainFrame()) {
+    if (callback) pendingCallback = callback;
+    return;
+  }
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
-  const callback = commandLine.find(argument => /^bgmres:/i.test(argument));
-  if (callback) mainWindow.webContents.send('logincode', decodeURI(callback));
+  if (callback) sendLoginCallback(mainWindow, callback);
 });
 
-function createWindow () {
+function createWindow (afterShow) {
     const screenElectron = require('electron').screen;
     const display = screenElectron.getDisplayNearestPoint(screenElectron.getCursorScreenPoint());
     const desktopBounds = require('./js/desktop-window.cjs').desktopBounds(display.workArea);
@@ -119,6 +175,12 @@ function createWindow () {
     }
 
     mainWindow = win;
+    win.webContents.once('did-finish-load', () => {
+      if (!pendingCallback) return;
+      sendLoginCallback(win, pendingCallback);
+      pendingCallback = undefined;
+    });
+    if (afterShow) win.once('show', () => setImmediate(afterShow));
     win.on('closed', function() {
       mainWindow = null;
       app.quit();});
@@ -169,11 +231,10 @@ var trayMenuTemplate = [
     {
       label: '关于',
       click: function () {
-        dialog.showMessageBox({
-          title  : '关于', 
-          type  : 'info', 
-          message : packageGet.name+" v"+packageGet.version+packageGet.buildinf+' Powered By Electron™.'
-        })
+        win.show();
+        appDialog.choose(win.webContents,{title:'关于',detail:packageGet.name+' v'+packageGet.version+packageGet.buildinf+' Powered By Electron™.',buttons:[
+          {label:'关闭',value:true,kind:'primary',cancel:true,autofocus:true}
+        ]}).catch(error=>console.warn('About dialog:',error.message));
       } //打开相应页面
     },
     // {
@@ -193,20 +254,11 @@ var trayMenuTemplate = [
     {
         label: '退出',
         click: function () {
-          dialog.showMessageBox({
-            type:"info",
-            buttons:["告辞！","我手滑了"],
-            title:"退出",
-            message:`真的要退出嘛？`
-          }).then((result)=>{
-              if(result.response==0){
-                  console.log("确定");app.quit();
-              }else if(result.response==1){
-                  console.log("取消")
-              }
-          }).catch((error)=>{
-              console.log(error);
-          });
+          win.show();
+          appDialog.choose(win.webContents,{title:'退出 bgm.res？',detail:'正在进行的下载会保存进度，下次启动时继续。',buttons:[
+            {label:'取消',value:false,kind:'quiet',cancel:true,autofocus:true},
+            {label:'退出',value:true,kind:'primary'}
+          ]}).then(confirmed=>{if(confirmed)app.quit();}).catch(error=>console.warn('Exit dialog:',error.message));
         }
     }
 ];
@@ -233,7 +285,7 @@ ipcMain.on("dev",(event,data) => {
 });
 
 //图标的上下文菜单
-trayIcon = path.join(__dirname, 'assets/icons');//选取目录
+const trayIcon = path.join(__dirname, 'assets/icons');//选取目录
 tray = new Tray(path.join(trayIcon, 'app.ico'));
 let contextMenu = Menu.buildFromTemplate(trayMenuTemplate);
 
@@ -255,7 +307,21 @@ app.setAsDefaultProtocolClient('bgmres');
 
 // Electron会在初始化完成并且准备好创建浏览器窗口时调用这个方法
 // 部分 API 在 ready 事件触发后才能使用。
-if (hasInstanceLock) app.whenReady().then(async () => { const linked = await require('./js/rename-binding-main.cjs').start({ipcMain, app, sysdata, snapshotStore:new Store({name:'discovery-cache'}), Datastore: require('nedb')}); require('./js/resource-search-main.cjs').register({ipcMain,app,sysdata,organizer:linked.organizer}); require('./js/subtitle-sources-main.cjs').register({ipcMain,app,sysdata}); createWindow(); linked.hydrate().catch(error => console.error('Metadata hydration failed:', error.message)); }).catch(error => { dialog.showErrorBox('重命名产物绑定失败', error.message); app.quit(); })
+if (hasInstanceLock) app.whenReady().then(async () => {
+  const linked = await require('./js/rename-binding-main.cjs').start({ipcMain, app, sysdata, snapshotStore:new Store({name:'discovery-cache'}), Datastore: require('nedb')});
+  const notify=(channel,value)=>{for(const window of BrowserWindow.getAllWindows())if(!window.isDestroyed())window.webContents.send(channel,value);};
+  const mpcBridge=require('./js/mpc-session-bridge.cjs').register({ipcMain,app,sysdata,fetchImpl:(url,options)=>require('electron').net.fetch(url,options),notify});
+  require('./js/episode-playlist.cjs').setSessionBridge(mpcBridge);
+  await require('./js/screenshot-library.cjs').register({ipcMain,app,sysdata,directory:linked.directory,Datastore:require('nedb'),getData:()=>linked.data,getCatalog:linked.getCatalog,sessionBridge:mpcBridge,notify});
+  stopDownloads = require('./js/resource-search-main.cjs').register({ipcMain,app,sysdata,organizer:linked.organizer});
+  require('./js/subtitle-sources-main.cjs').register({ipcMain,app,sysdata});
+  createWindow(async () => {
+    if (quitting) return;
+    try { await linked.validateStartup(); }
+    catch (error) { console.error('Startup library validation failed:', error.message); }
+    if (!quitting) linked.hydrate().catch(error => console.error('Metadata hydration failed:', error.message));
+  });
+}).catch(error => { dialog.showErrorBox('重命名产物绑定失败', error.message); app.quit(); })
 
 //当所有窗口都被关闭后退出
 app.on('window-all-closed', () => {
@@ -269,7 +335,7 @@ app.on('window-all-closed', () => {
 app.on('activate', () => {
   // 在macOS上，当单击dock图标并且没有其他窗口打开时，
   // 通常在应用程序中重新创建一个窗口。
-  if (BrowserWindow.getAllWindows().length === 0) {
+  if (!quitting && BrowserWindow.getAllWindows().length === 0) {
     createWindow()
   }
 })

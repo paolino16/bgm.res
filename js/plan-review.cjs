@@ -1,26 +1,5 @@
 const path=require('node:path');
 const key=value=>path.resolve(value).replace(/\\/g,'/').toLowerCase();
-function mappingKey(plan,row){
-  const sid=String(row.subject_id||(plan.context?.requires_subject_assignment?'':plan.context?.subject_id)||'');
-  return JSON.stringify([sid,String(row.episode_id||''),[...(row.episode_ids||[])].map(String).sort(),row.category||'',row.filename||'',row.version||'',row.season??null,row.episode??null,Boolean(row.skip)]);
-}
-function isMappingConfirmed(plan,row){return Boolean(row.mapping_confirmation&&row.mapping_confirmation===mappingKey(plan,row));}
-function canConfirmMapping(plan,row){
-  if(plan.context?.layout!=='bangumi'||row.skip)return false;
-  const sid=String(row.subject_id||(plan.context.requires_subject_assignment?'':plan.context.subject_id)||'');
-  const subjects={[String(plan.context.subject_id)]:plan.context,...plan.context.subjects},subject=subjects[sid];
-  if(!subject)return false;
-  if(row.category==='extra')return true;
-  const catalog=subject.episodes||[];
-  if(row.category==='episode')return row.episode_id!=null&&row.episode_id!==''&&catalog.some(ep=>String(ep.id)===String(row.episode_id));
-  if(row.category==='collection'){const ids=(row.episode_ids||[]).map(String);return ids.length>=2&&new Set(ids).size===ids.length&&ids.every(id=>catalog.some(ep=>String(ep.id)===id&&Number(ep.type)===0));}
-  return false;
-}
-function confirmMappings(plan,rows,sources){
-  const selected=new Set(sources);let count=0;
-  const updated=rows.map(row=>{if(!selected.has(row.source)||!canConfirmMapping(plan,row)||isMappingConfirmed(plan,row))return row;count++;return {...row,manual_mapping:true,mapping_confirmation:mappingKey(plan,row)};});
-  return {rows:updated,count};
-}
 function describeMapping(plan,row){
   if(row.skip)return '跳过 · 保持文件原样';
   if(plan.context?.layout!=='bangumi')return '季 '+(row.season??'未定')+' / 集 '+(row.episode??'未定');
@@ -47,19 +26,25 @@ function reviewRows(plan,rows,review){
     item.preview=preview.get(item.key);
     if(!item.row.skip&&!item.preview?.target&&!item.reasons.length)item.reasons.push('尚未生成目标映射');
     item.validationReasons=[...item.reasons];
-    item.confirmed=isMappingConfirmed(plan,item.row);
-    item.canConfirm=canConfirmMapping(plan,item.row)&&!item.confirmed;
-    if(item.row.mapping_confirmation&&!item.confirmed&&!item.row.skip)item.reasons.push('映射已变化，请重新确认');
-    if(item.row.ai&&item.row.ai.confidence!=='High'&&!item.row.manual_mapping)item.reasons.push('AI '+item.row.ai.confidence+' 置信度：'+item.row.ai.reason);
-    item.attention=!item.row.skip&&item.reasons.length>0;
+    item.aiMapped=Boolean(item.row.ai&&!item.row.manual_mapping&&item.row.category!=='unresolved');
+    item.attention=!item.row.skip&&item.validationReasons.length>0;
     item.target=item.preview?.target||'';item.targetLabel=item.preview?.target_label||'待确认目标';
-    item.status=item.row.skip?'跳过':item.attention?'需核对':item.preview?.action==='同源跳过'?'同源保留':item.confirmed?'已确认':'正常';
+    item.status=item.row.skip?'跳过':item.attention?'需核对':item.aiMapped?'AI 映射':item.row.manual_mapping?'已人工调整':item.preview?.action==='同源跳过'?'同源保留':'正常';
   }
   return files.sort((a,b)=>Number(b.attention)-Number(a.attention)||Number(a.row.skip)-Number(b.row.skip)||a.index-b.index);
 }
 function batchRows(rows,sources,action){
   if(!['extra','skip'].includes(action))throw Error('不支持的批量操作');
   const selected=new Set(sources);
-  return rows.map(row=>!selected.has(row.source)?row:action==='skip'?{...row,skip:true}:{...row,category:'extra',episode_id:null,episode_ids:[],skip:false,manual_mapping:true});
+  return rows.map(row=>!selected.has(row.source)?row:action==='skip'?{...row,skip:true}:setExtra(row,true));
 }
-module.exports={reviewRows,batchRows,canConfirmMapping,confirmMappings,isMappingConfirmed,describeMapping};
+function setExtra(row,enabled,subjectId){
+  if(enabled){
+    const previous=row.category==='extra'?row.extra_previous_mapping:{subject_id:row.subject_id??null,category:row.category||'unresolved',episode_id:row.episode_id??null,episode_ids:[...(row.episode_ids||[])],skip:Boolean(row.skip)};
+    return {...row,extra_previous_mapping:previous,...(subjectId?{subject_id:String(subjectId)}:{}),category:'extra',episode_id:null,episode_ids:[],skip:false,manual_mapping:true};
+  }
+  const restored={...row,...(row.extra_previous_mapping||{category:'unresolved',episode_id:null,episode_ids:[],skip:false}),manual_mapping:true};
+  delete restored.extra_previous_mapping;
+  return restored;
+}
+module.exports={reviewRows,batchRows,setExtra,describeMapping};

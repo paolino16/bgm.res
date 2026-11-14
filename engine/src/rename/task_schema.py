@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,13 +34,26 @@ def normalize_task(task):
     return result
 
 
+def _replace_atomic(temp, path):
+    # Windows indexers/scanners may briefly deny replacing a just-written journal.
+    # Retry the same atomic rename; never truncate or remove the previous file.
+    for attempt in range(7):
+        try:
+            temp.replace(path)
+            return
+        except PermissionError as error:
+            if getattr(error, 'winerror', None) not in (5, 32, 33) or attempt == 6:
+                raise
+            time.sleep(min(0.01 * 2 ** attempt, 0.2))
+
+
 def atomic_write(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f'{path.name}.{uuid.uuid4().hex}.tmp')
     try:
         temp.write_bytes(json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8'))
-        temp.replace(path)
+        _replace_atomic(temp, path)
     finally:
         temp.unlink(missing_ok=True)
 

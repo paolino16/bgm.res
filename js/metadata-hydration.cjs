@@ -3,7 +3,13 @@ function create({data,network,save,thumbnails,transaction,notify,report}){
   let running,requested=false;
   const {normalizeAirDate}=require('./air-date.cjs');
   const missingCover=work=>!work.Cover||work.Cover==='./assets/banner.jpg';
-  const missing=work=>work?.RenameBinding&&(missingCover(work)||(!normalizeAirDate(work.AirDate)&&!work.AirDateChecked)||!work.RankChecked);
+  const missingScore=work=>!(Number(work.Score)>0)&&!work.ScoreChecked;
+  const aniNeedsAlignment=work=>work?.SourceType==='ani-rss'&&!work.BangumiMetadataAligned;
+  const missing=work=>{
+    if(!/^[1-9]\d*$/.test(String(work?.bgmID||''))||work.ExistCondition==='Deleted')return false;
+    const registered=work.ExistCondition==='Exist'||work.RenameBinding||work.AniRssBinding;
+    return registered&&(missingCover(work)||missingScore(work)||(!normalizeAirDate(work.AirDate)&&!work.AirDateChecked)||!work.RankChecked||aniNeedsAlignment(work));
+  };
   async function batch(){
     const keys=Object.keys(data).filter(key=>missing(data[key])),errors=[];let done=0;
     async function worker(){while(keys.length){const key=keys.shift(),id=data[key]?.bgmID;try{
@@ -13,14 +19,26 @@ function create({data,network,save,thumbnails,transaction,notify,report}){
         if(response.status!==200)throw Error('HTTP '+response.status);
         info=JSON.parse(response.body);
       }
+      const artwork=data[key]?.Cover;
+      let localArtwork;
+      if(/^https:\/\/(lain\.bgm\.tv|lain\.bangumi\.tv)\//.test(artwork||'')){
+        try{localArtwork=await network.image?.(artwork);}catch{/* Keep existing artwork when the image host is unavailable. */}
+      }
       await transaction(async()=>{
         const current=data[key];if(!missing(current)||String(current.bgmID)!==String(id))return;
         const date=normalizeAirDate(info.date);
         const rank=Number(info.rating?.rank);
-        const next={...current,Rank:Number.isInteger(rank)&&rank>0?rank:null,RankChecked:true,AirDate:date||normalizeAirDate(current.AirDate),AirDateChecked:true,
+        const align=aniNeedsAlignment(current),next={...current,Rank:Number.isInteger(rank)&&rank>0?rank:null,RankChecked:true,AirDate:date||normalizeAirDate(current.AirDate),AirDateChecked:true,
           Year:date?date.slice(0,4):current.Year};
-        if(missingCover(current))Object.assign(next,{Cover:info.images?.large||current.Cover,Score:info.rating?.score??current.Score,
+        if(missingScore(current)){
+          const score=Number(info.rating?.score);
+          if(Number.isFinite(score)&&score>0)next.Score=score;
+          next.ScoreChecked=true;
+        }
+        if(missingCover(current)||align)Object.assign(next,{Cover:info.images?.large||current.Cover,Score:info.rating?.score??current.Score,
           Type:info.platform||current.Type,Name:info.name_cn||info.name||current.Name,Eps:info.eps||current.Eps});
+        else if(localArtwork&&current.Cover===artwork)next.Cover=localArtwork;
+        if(align)next.BangumiMetadataAligned=true;
         await save(key,next);data[key]=next;await thumbnails.prepare({work:next});
       });
     }catch(error){errors.push({subject:id,error:error.message});}

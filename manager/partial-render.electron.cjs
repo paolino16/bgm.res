@@ -36,6 +36,16 @@ ipcMain.handle('downloads:list',()=>({rows:[{hash:'fixture',title:'下载进度�
 ipcMain.handle('resources:files',()=>({files:[{path:'Arcane/Season 2/01.mkv',size:536870912},{path:'Arcane/Subtitles/01.chs.ass',size:2048}],size:536872960}));
 ipcMain.handle('resources:romaji',()=> 'kaze no tani');
 ipcMain.handle('resources:settings',()=>({enabled:false,folder:'fixture'}));
+let mpcSettings={enabled:false,endpoint:'http://127.0.0.1:13579'},linkDirectory='D:/fixture/screenshot-links';
+ipcMain.handle('ani-rss:settings',()=>({enabled:false,url:'http://127.0.0.1:7789/'}));
+ipcMain.handle('mpc-session:status',()=>({settings:mpcSettings,connected:false,error:''}));
+ipcMain.handle('mpc-session:poll',()=>({settings:mpcSettings,connected:true,observed:{file:'验证作品 EP01.mkv'}}));
+ipcMain.handle('mpc-session:configure',(_,value)=>({settings:mpcSettings={...value},connected:false,error:''}));
+ipcMain.handle('screenshots:links-status',()=>({directory:linkDirectory,configured:true}));
+ipcMain.handle('screenshots:links-configure',(_,value)=>({directory:linkDirectory=value,configured:true}));
+ipcMain.handle('screenshots:links-rebuild',()=>({created:2,removed:2,failed:0}));
+ipcMain.handle('screenshots:overview',()=>({total:2,matched:2,pending:0,unrecognized:0,subjects:0,folder:'D:/fixture/captures',linkDirectory,watching:true}));
+ipcMain.handle('screenshots:inbox',()=>({total:0,rows:[]}));ipcMain.handle('screenshots:subjects',()=>[]);
 ipcMain.handle('resources:search',(_, {source,query,cursor})=>{
  queriedSources.push(source);
  if(query==='预取提示验证' && source==='knaben'){
@@ -71,6 +81,36 @@ app.whenReady().then(async()=>{
  async function snapshot(name){await js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');await pause();fs.writeFileSync(path.join(out,name+'.png'),(await w.webContents.capturePage()).toPNG());}
  const click=text=>js(`[...document.querySelectorAll('button')].find(b=>(b.getAttribute('aria-label')===${JSON.stringify(text)}||b.textContent===${JSON.stringify(text)})).click()`);
  await w.webContents.session.clearStorageData({storages:['localstorage']});await w.loadFile(path.join(root,'desktop.html'));await pause();
+ if(process.env.BGM_MPC_STYLE_QA){
+   await js("document.querySelector('[data-nav=settings]').click()");await pause();
+   await checkMpcSettings();
+   app.quit();return;
+ }
+ async function checkMpcSettings(){
+   const gutterScroll=side=>js(`(() => {
+     const viewport=document.querySelector('#content');
+     const bounds=viewport.getBoundingClientRect();
+     const card=document.querySelector('.appearance-settings').getBoundingClientRect();
+     const x=${side==='left'?'bounds.left+8':'bounds.left+viewport.clientWidth-8'};
+     const y=Math.floor(card.top+20);
+     const target=document.elementFromPoint(x,y);
+     if(target!==viewport)return false;
+     viewport.scrollTop=0;
+     return !target.dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,deltaY:120}));
+   })()`);
+   for(const side of ['left','right']){
+     assert.equal(await gutterScroll(side),true,`settings ${side} gutter routes wheel events to the scroll handler`);
+   }
+   await js("document.querySelector('#content').scrollTop=0");
+   await check('MPC settings use the shared fields and accessible folder control',"Array.from(document.querySelectorAll('.mpc-settings-fields input')).length===2&&Array.from(document.querySelectorAll('.mpc-settings-fields input')).every(input=>input.closest('.organizer-field')&&parseFloat(getComputedStyle(input).borderRadius)>0)&&document.querySelector('.mpc-directory-control button').getAttribute('aria-label')==='选择链接目录'");
+   await click('测试 Web Interface');await pause();
+   await check('MPC connection test shows the result',"document.querySelector('.mpc-settings [role=status]').dataset.state==='success'");
+   await snapshot('settings-screenshot-mpc');
+   w.setSize(740,800);await pause();
+   await js("document.querySelector('[data-theme-id=codex-light]').click();document.querySelector('.mpc-settings').scrollIntoView({block:'start'})");
+   await check('MPC settings stack fields at narrow widths',"getComputedStyle(document.querySelector('.mpc-settings-fields')).gridTemplateColumns.split(' ').length===1&&document.querySelector('.mpc-settings').scrollWidth<=document.querySelector('.mpc-settings').clientWidth+2");
+   await snapshot('settings-screenshot-mpc-narrow');w.setSize(1360,860);await pause();
+ }
  await js("document.querySelector('[data-nav=discovery]').click()");await pause();
  await check('old backend cannot silently ignore rank filters',"document.querySelector('[aria-label=类型]').disabled && document.querySelector('.discovery').textContent.includes('重启应用')");
  supportsRankFilters=true;await js("discoveryUI.render()");await pause();
@@ -233,7 +273,7 @@ app.whenReady().then(async()=>{
  data.WorkSaveNo1.EPDetails.EP1.Versions=['Other','SweetSub&LoliHouse'].map(g=>({path:'D:/fixture/藤本树17-26 EP06 ['+g+'].mkv'}));
  await js("window.groupFixtureBackup=JSON.stringify(activeWork());window.groupFixture=activeWork();groupFixture.EPDetails.EP1.Versions=['Other','SweetSub&LoliHouse'].map(g=>({path:'D:/fixture/藤本树17-26 EP06 ['+g+'].mkv'}));renderDetail();void 0");await pause();
  await js("[...document.querySelectorAll('.file-row')].find(r=>r.textContent.includes('[SweetSub&LoliHouse]')).querySelector('.file-actions button').click()");await pause();
- await check('default subtitle group persists and drives chapter playback',"activeWork().DefaultSubtitleGroup==='SweetSub&LoliHouse'&&episodePath(activeWork(),activeWork().EPDetails.EP1).includes('[SweetSub&LoliHouse]')&&[...document.querySelectorAll('.file-actions button')].some(b=>b.textContent==='默认字幕组'&&b.disabled)");
+ await check('default subtitle group persists and drives chapter playback',"activeWork().DefaultSubtitleGroup==='SweetSub&LoliHouse'&&episodePath(activeWork(),activeWork().EPDetails.EP1).includes('[SweetSub&LoliHouse]')&&[...document.querySelectorAll('.file-actions button')].some(b=>b.textContent==='默认发布组'&&b.disabled)");
  await snapshot('default-subtitle-group');w.setSize(760,800);await pause();await snapshot('default-subtitle-group-narrow');
  await check('default group actions fit narrow details',"document.querySelector('#content').scrollWidth<=document.querySelector('#content').clientWidth+2");
  delete data.WorkSaveNo1.EPDetails.EP1.Versions;delete data.WorkSaveNo1.DefaultSubtitleGroup;
@@ -287,8 +327,9 @@ app.whenReady().then(async()=>{
  await click('编辑信息');await js("window.editBefore=document.querySelector('.edit-form input');editBefore.value='未保存的作品名';editBefore.focus()");w.webContents.send('library:updated');await pause();
  await check('background update keeps unsaved detail form',"editBefore===document.querySelector('.edit-form input')&&editBefore.value==='未保存的作品名'&&document.activeElement===editBefore");
  await click('取消');await check('cancel edit keeps detail hero',"heroBefore===document.querySelector('.detail-hero')");
- await js("document.querySelector('[data-nav=settings]').click();window.settingsBefore=document.querySelector('.appearance-settings');window.themeBefore=document.querySelector('.theme-picker');document.querySelector('[data-mode=list]').click();document.querySelectorAll('.theme-card')[1].click()");
- await check('settings mode and theme keep settings controls',"settingsBefore===document.querySelector('.appearance-settings')&&themeBefore===document.querySelector('.theme-picker')&&document.querySelectorAll('.theme-card.selected').length===1");
+ await js("document.querySelector('[data-nav=settings]').click();window.settingsBefore=document.querySelector('.appearance-settings');window.themeBefore=document.querySelector('.theme-picker');document.querySelector('.appearance-settings .appearance-toggle').click();document.querySelectorAll('.theme-card')[1].click()");
+ await check('settings appearance controls keep their nodes',"settingsBefore===document.querySelector('.appearance-settings')&&themeBefore===document.querySelector('.theme-picker')&&document.querySelectorAll('.theme-card.selected').length===1");
+ await check('screenshot settings expose MPC web bridge and rebuild directory',"[...document.querySelectorAll('.settings-card h3')].some(h=>h.textContent==='截图与 MPC-HC')&&document.querySelector('input[placeholder=\"http://127.0.0.1:13579\"]')&&document.querySelector('input[placeholder*=\"截图整理库\"]')");
  w.webContents.send('library:updated');await pause();await check('background keeps settings',"settingsBefore===document.querySelector('.appearance-settings')");
  assert.equal(organizerReads,1,'tasks preload once before first organizer navigation');
  await js("document.querySelector('[data-nav=organizer]').click()");await pause();
@@ -302,8 +343,10 @@ app.whenReady().then(async()=>{
  await check('plan tools are always visible without disclosures',"document.querySelectorAll('.plan-secondary-tools>section').length===3&&!document.querySelector('.plan-secondary-tools details')&&document.querySelector('[aria-label=方案辅助模型]').getBoundingClientRect().width>0");
  await check('plan tools omit explanatory copy',"!['用量说明','仅发送相对文件名','载入后，可在'].some(text=>document.querySelector('.plan-secondary-tools').textContent.includes(text))");
  await js("window.aiTool=document.querySelector('.plan-tool-section');window.modelBefore=document.querySelector('[aria-label=方案辅助模型]');window.scopeBefore=document.querySelector('[aria-label=\"AI 映射范围\"]');modelBefore.value='glm-4-flash-250414';modelBefore.dispatchEvent(new Event('change'));scopeBefore.value='all';scopeBefore.dispatchEvent(new Event('change'))");
- await check('plan management is not collapsible',"document.querySelector('.plan-management').tagName==='SECTION'&&!document.querySelector('.plan-management summary')");
- await js("window.groupBefore=document.querySelector('[aria-label=方案字幕组]');groupBefore.value='7³ACG';groupBefore.dispatchEvent(new Event('input'))");
+ await check('review columns share stable arrow and status positions',"(()=>{const rows=[...document.querySelectorAll('.plan-review-row')];return ['.plan-row-arrow','.plan-row-status'].every(selector=>Math.abs(rows[0].querySelector(selector).getBoundingClientRect().left-rows[1].querySelector(selector).getBoundingClientRect().left)<.5);})()");
+ await check('AI scope offers concise unresolved, problem and automatic choices',"[...document.querySelector('[aria-label=\"AI 映射范围\"]').options].map(option=>option.textContent).join('|')==='未映射章节|问题章节|全部自动映射'");
+ await check('plan cancellation stays quiet beside validation actions',"!document.querySelector('.plan-management')&&[...document.querySelector('.plan-review-actions').querySelectorAll('button')].some(button=>['放弃此方案','取消本次重新识别'].includes(button.textContent))&&!document.querySelector('#content').textContent.includes('此方案没有重新识别前的快照')");
+ await js("window.groupBefore=document.querySelector('[aria-label=方案发布组]');groupBefore.value='7³ACG';groupBefore.dispatchEvent(new Event('input'))");
  await snapshot('plan-tools');
  await click('更新检查');await pause();
  await check('check preserves visible tools and selected options',"aiTool===document.querySelector('.plan-tool-section')&&modelBefore.value==='glm-4-flash-250414'&&scopeBefore.value==='all'&&groupBefore.value==='7³ACG'");

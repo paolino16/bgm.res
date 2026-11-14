@@ -10,9 +10,9 @@ function setPlanLocked(host,locked){
 }
 async function runPlanAI({pending,task,request,isCurrent,apply,notify,sync}){
   if(pending.has(task.uuid))throw Error('本方案已在后台识别，请勿重复提交');
-  pending.set(task.uuid,true);sync();notify('AI 已在后台识别，可以返回浏览其他页面。');
+  const run={jobId:null,cancelling:false};pending.set(task.uuid,run);sync();notify('AI 已在后台识别，可以返回浏览其他页面。');
   try{
-    const result=await request();
+    const result=await request(run);
     if(isCurrent()){apply(result);notify('AI 方案已生成，请核对后执行');}
     else notify('AI 识别已完成：'+task.name+'。重新打开该任务即可查看结果。');
     return result;

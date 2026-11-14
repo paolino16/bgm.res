@@ -39,6 +39,22 @@ def related_candidates(decisions, relations):
     return list(suggestions.values())
 
 
+def related_candidates_for_subjects(decisions, subjects, selected=()):
+    """Collect special/prequel suggestions from every selected parent subject."""
+    excluded = {str(value) for value in selected}
+    suggestions = {}
+    for subject in subjects:
+        relations = subject.get('relations', [])
+        for item in related_candidates(decisions, relations):
+            if str(item['id']) not in excluded:
+                relation = next((row.get('relation') for row in relations
+                                 if str(row.get('id')) == str(item['id'])), '关联作品')
+                item['suggestion_reason'] = (f"{subject.get('name') or '已选作品'} · "
+                                             f'检测到未映射的 OAD/OVA/SP · 本篇的{relation}')
+                suggestions.setdefault(str(item['id']), item)
+    return list(suggestions.values())
+
+
 def prioritize(search, suggestions):
     if suggestions:
         ordered = {str(c['id']): c for c in suggestions}
